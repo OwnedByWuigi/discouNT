@@ -10,3 +10,5 @@ media/audio/test2.wav
 
 # Explicitly include .github directory
 !.github/
+
+.DS_Store

@@ -75,6 +75,10 @@ static int resize_start_x = 0;
 static int resize_start_y = 0;
 static int resize_start_width = 0;
 static int resize_start_height = 0;
+static uint32_t *bg_pixels = 0;
+static int bg_pixels_w = 0;
+static int bg_pixels_h = 0;
+int captured = 0;
 
 typedef enum _CAPTION_BUTTON_HIT {
     CAPBTN_NONE = 0,
@@ -630,6 +634,19 @@ static int has_visible_menu_popup(void) {
     return 0;
 }
 
+static void close_active_menu_popups(void) {
+    for (int i = window_count - 1; i >= 0; i--) {
+        WINDOW *win = (WINDOW*)ObReferenceObject(window_list[i]);
+        if (win && win->visible && is_menu_popup_window(win)) {
+            HANDLE popup_hwnd = window_list[i];
+            ObDereferenceObject(popup_hwnd);
+            Win32kDestroyWindow(popup_hwnd);
+        } else if (win) {
+            ObDereferenceObject(window_list[i]);
+        }
+    }
+}
+
 static int is_title_bar(WINDOW *win, int x, int y) {
     if (!(win->style & WS_CAPTION)) return 0;
 
@@ -841,9 +858,20 @@ static void render_scene(HANDLE skip_window) {
 static void begin_fast_drag(HANDLE hwnd) {
     WINDOW *win = (WINDOW*)ObReferenceObject(hwnd);
     if (!win) return;
-    /* Activation may have changed the caption state. Establish it only in
-       this window's damage rectangle before taking the snapshot. */
+    
+    close_active_menu_popups();
     MouseEraseCursor();
+    
+    if (!captured) {
+        render_scene(hwnd);
+        if (bg_pixels) kfree(bg_pixels);
+        bg_pixels_w = FbGetWidth();
+        bg_pixels_h = FbGetHeight();
+        bg_pixels = (uint32_t*)kmalloc(bg_pixels_w * bg_pixels_h * sizeof(uint32_t));
+        if (bg_pixels) FbCaptureRGB(0, 0, bg_pixels_w, bg_pixels_h, bg_pixels, bg_pixels_w);
+        captured = 1;
+    }
+
     FbSetClipRect(win->x, win->y, win->width, win->height);
     paint_desktop_area(win->x, win->y, win->width, win->height);
     draw_window_frame(win);
@@ -856,7 +884,6 @@ static void begin_fast_drag(HANDLE hwnd) {
     drag_pixels = (uint32_t*)kmalloc((uint32_t)win->width * (uint32_t)win->height * sizeof(uint32_t));
     if (drag_pixels) FbCaptureRGB(win->x, win->y, win->width, win->height, drag_pixels, win->width);
     MouseDrawCursor();
-    FbSwapBuffers();
     ObDereferenceObject(hwnd);
 }
 
@@ -866,7 +893,7 @@ static void fast_drag_present(WINDOW *win, int old_x, int old_y) {
     int right = old_x + win->width > win->x + win->width ? old_x + win->width : win->x + win->width;
     int bottom = old_y + win->height > win->y + win->height ? old_y + win->height : win->y + win->height;
 
-    MouseEraseCursor();
+    //MouseEraseCursor();
     FbSetClipRect(left, top, right - left, bottom - top);
     paint_desktop_area(left, top, right - left, bottom - top);
     for (int pass = 0; pass < 2; pass++) for (int i = 0; i < window_count; i++) {
@@ -877,7 +904,7 @@ static void fast_drag_present(WINDOW *win, int old_x, int old_y) {
                              left, top, right - left, bottom - top))) {
             if (window_list[i] != drag_window || !drag_pixels) {
                 draw_window_frame(other);
-                if (other->wndProc && !other->minimized) other->wndProc(window_list[i], WM_PAINT, 0, 0);
+                //if (other->wndProc && !other->minimized) other->wndProc(window_list[i], WM_PAINT, 0, 0);
             }
         }
         if (other) ObDereferenceObject(window_list[i]);
@@ -1143,7 +1170,7 @@ void Win32kGetWindowRect(HANDLE hwnd, RECT *rect) {
 }
 
 void Win32kHandleMouseDown(int x, int y, int button) {
-    if (button != 1) return;
+    if (button != 1 && button != 2) return;
     
     HANDLE hwnd = find_window_at(x, y);
     WINDOW *win;
@@ -1152,12 +1179,13 @@ void Win32kHandleMouseDown(int x, int y, int button) {
     win = (WINDOW*)ObReferenceObject(hwnd);
     if (!win) return;
 
-    /* The desktop is an input surface, but never a foreground window.  It
-       must remain at the bottom of the compositor and background clicks must
-       not replace the active application. */
+    HANDLE prev_active = active_window;
     if (!win->desktop && !(win->exstyle & WS_EX_NOACTIVATE)) {
         raise_window(hwnd);
         set_window_active(hwnd);
+        if (active_window != prev_active) {
+            Win32kRedrawAll();
+        }
     }
     
     {
@@ -1243,6 +1271,7 @@ void Win32kHandleMouseUp(int x, int y, int button) {
     if (dragging) {
         SerialPutString("[Win32k] Drag end\r\n");
         dragging = 0;
+        captured = 0;
         drag_window = INVALID_HANDLE;
         if (drag_pixels) kfree(drag_pixels);
         drag_pixels = 0;

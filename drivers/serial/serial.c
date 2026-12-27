@@ -137,3 +137,42 @@ void SerialPrintDec(uint32_t val) {
     
     SerialPutString(p);
 }
+
+/* --- Boot animation screen overlay callback --- */
+
+static SerialScreenOverlayFn serial_screen_overlay = 0;
+
+void SerialSetScreenOverlay(SerialScreenOverlayFn fn) {
+    serial_screen_overlay = fn;
+}
+
+/* --- Structured debug logging --- */
+
+void SerialDebugInfo(const char *msg) {
+    SerialPutString(">> ");
+    SerialPutString(msg);
+    SerialPutString("\r\n");
+    if (serial_screen_debug_enabled && serial_screen_overlay) {
+        /* Build prefixed line for overlay: ">> msg" */
+        serial_screen_overlay(msg);
+    }
+}
+
+void SerialDebugWarn(const char *msg) {
+    SerialPutString("[Warn]: ");
+    SerialPutString(msg);
+    SerialPutString("\r\n");
+    if (serial_screen_debug_enabled && serial_screen_overlay) {
+        serial_screen_overlay(msg);
+    }
+}
+
+void SerialDebugError(const char *msg) {
+    SerialPutString("[ERR]: ");
+    SerialPutString(msg);
+    SerialPutString("\r\n");
+    if (serial_screen_debug_enabled && serial_screen_overlay) {
+        serial_screen_overlay(msg);
+    }
+}
+

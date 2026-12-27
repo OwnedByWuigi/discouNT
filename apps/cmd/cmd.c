@@ -515,6 +515,8 @@ static void cmd_process_input(void) {
         cmd_append_line("Filesystem: CDFS (ISO 9660)");
     } else if (strcmp(cmd, "CLS") == 0) {
         cmd_clear_lines();
+    } else if (strcmp(cmd, "CLEAR") == 0) {
+        cmd_clear_lines();
     } else if (strcmp(cmd, "PWD") == 0) {
         cmd_append_line(current_path);
     } else if (strcmp(cmd, "PATH") == 0) {

@@ -5,7 +5,7 @@ align 4
     dd 0x00000007
     dd -(0x1BADB002 + 0x00000007)
     dd 0, 0, 0, 0, 0
-    dd 1, 640, 480, 32
+    dd 1, 1024, 768, 32
 section .text
 global start64
 extern kmain

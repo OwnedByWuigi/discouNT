@@ -13,6 +13,7 @@ int ReleaseDC(HWND hWnd, HDC hDC) { (void)hWnd; if (hDC) GdiDestroyScreenDC(hDC)
 HDC BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
     U32_WINDOW *win = u32_lookup_window(hWnd);
     HDC hdc;
+    if (win) u32_clear_invalid(hWnd);
     if (win && !win->top_level) {
         RECT rc;
         u32_get_absolute_rect(win, &rc);
@@ -31,9 +32,6 @@ HDC BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
 BOOL EndPaint(HWND hWnd, const PAINTSTRUCT *lpPaint) {
     (void)hWnd;
     if (lpPaint && lpPaint->hdc) GdiDestroyScreenDC(lpPaint->hdc);
-    /* Commit the completed paint.  Background roots are excluded from the
-     * invalidation pump, so this remains a cheap cursor/present operation. */
-    Win32kRefreshCursor();
     return TRUE;
 }
 

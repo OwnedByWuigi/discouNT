@@ -11,6 +11,11 @@ typedef enum {
     THREAD_TERMINATED
 } THREAD_STATE;
 
+#define TARGET_CORE_ANY          0xFFFFFFFFU
+#define TARGET_CORE_KERNEL       0U   /* Core 0: Kernel loops & services */
+#define TARGET_CORE_USERAPP      1U   /* Core 1: Front-end applications */
+#define TARGET_CORE_APP_THREADS  2U   /* Core 2+: App background threads */
+
 typedef struct _THREAD {
     HANDLE handle;
     THREAD_STATE state;
@@ -32,6 +37,7 @@ typedef struct _THREAD {
     uintptr_t context_r17;
     uintptr_t context_ra;
     uint32_t wait_handle;
+    uint32_t target_core;
     struct _THREAD *next;
 } THREAD;
 
@@ -56,6 +62,8 @@ typedef struct _EVENT {
 void KeInit(void);
 void KeAttachCurrentThread(const char *name);
 HANDLE KeCreateThread(void (*entry)(void *), void *arg, uint32_t stack_size);
+HANDLE KeCreateThreadEx(void (*entry)(void *), void *arg, uint32_t stack_size, uint32_t target_core);
+uint32_t KeGetProcessorCount(void);
 HANDLE KeCreateProcess(const char *name);
 void KeTerminateThread(HANDLE thread_handle);
 void KeYield(void);

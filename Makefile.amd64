@@ -1,6 +1,8 @@
-CC := clang
+BUILD_DIR := build/amd64
+CC := gcc
 LD := ld
 NASM := nasm
+ISO_NAME := ntos-amd64.iso
 ISO_DIR := $(BUILD_DIR)/iso
 DISCOUNT_DIR := $(ISO_DIR)/DISCOUNT
 FONT_SOURCES := $(wildcard media/fonts/*.ttf)
@@ -13,19 +15,19 @@ WALLPAPER_STAMP := $(WEB_DIR)/.stamp
 
 CPPFLAGS := -Iinclude/win32 -Ikernel -Iwin32 -Idrivers/cdfs -Idrivers/fb \
  -Idrivers/keyboard -Idrivers/mouse -Idrivers/net -Idrivers/usb \
- -Idrivers/serial -Idrivers/vga -Idrivers/fat32 -Idrivers/input -Idrivers/ide -Idrivers/ahci -Idrivers/audio -Iwin32/w32k -Iwin32/smss -Iwin32/csrss
+ -Idrivers/serial -Idrivers/vga -Idrivers/fat32 -Idrivers/input -Idrivers/ide -Idrivers/ahci -Idrivers/audio -Iwin32/w32k -Iwin32/smss -Iwin32/csrss -Icompat/png
 CPPFLAGS += -Icompat/wdf/platform/include
 CFLAGS := -ffreestanding -nostdlib -fno-builtin -fno-stack-protector \
  -nostartfiles -m64 -mno-red-zone -fno-pic -O0
 USER_CFLAGS := -ffreestanding -nostdlib -nostartfiles -fno-builtin \
  -fno-stack-protector -fPIC -fshort-wchar -m64 -mno-red-zone -O0
 KERNEL := $(BUILD_DIR)/kernel.elf
-SRCS := kernel/core/util.c kernel/core/invoke.c kernel/rtl/rtlpath.c kernel/mm/mm.c kernel/mm/pmm.c kernel/mm/vmm.c kernel/arch/x86/hal.c kernel/ob/object.c kernel/io/io.c kernel/io/service.c kernel/io/wudf_transport.c compat/jpeg/picojpeg.c compat/jpeg/jpeg_image.c kernel/core/ke.c \
+SRCS := kernel/core/util.c kernel/core/invoke.c kernel/rtl/rtlpath.c kernel/mm/mm.c kernel/mm/pmm.c kernel/mm/vmm.c kernel/arch/x86/hal.c kernel/ob/object.c kernel/io/io.c kernel/io/service.c kernel/io/wudf_transport.c compat/jpeg/picojpeg.c compat/jpeg/jpeg_image.c compat/png/png_image.c kernel/core/ke.c \
  kernel/loader/peloader.c kernel/core/kexports.c kernel/io/driver.c kernel/io/driver_stubs.c kernel/audio/audio_service.c kernel/core/setup.c \
  kernel/core/subsystem.c kernel/core/nativecmd.c kernel/core/bugcheck.c compat/wdf/platform/src/wdf_platform.c compat/wdf/platform/src/wdf_core.c kernel/arch/x86/idt.c \
  kernel/arch/x86/isr.c drivers/fat32/fat32.c drivers/fb/storage.c drivers/input/input.c drivers/ide/ide.c drivers/ahci/ahci.c drivers/usb/usb.c drivers/usb/usb_msc.c \
  drivers/usb/uhci.c drivers/usb/ohci.c drivers/usb/ehci.c drivers/usb/xhci.c \
- win32/csrss/csrss_init.c win32/csrss/csrss.c win32/smss/smss_init.c win32/smss/smss.c kernel/core/entry.c
+ win32/csrss/csrss_init.c win32/csrss/csrss.c win32/smss/smss_init.c win32/smss/smss.c kernel/core/entry.c kernel/core/boot_anim.c kernel/core/early_fb.c
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRCS))
 BOOT := $(BUILD_DIR)/boot/boot64.o
 ISR := $(BUILD_DIR)/kernel/isr_stubs64.o
@@ -76,6 +78,10 @@ iso: $(KERNEL) userspace $(MAIN_GRP) $(MEDIA_FILES) $(WALLPAPER_STAMP)
 	@mkdir -p $(MEDIA_DIR)
 	@mkdir -p $(WEB_DIR)
 	@for audio in $(MEDIA_FILES); do cp "$$audio" "$(MEDIA_DIR)/$$(basename "$$audio")"; done
+	@mkdir -p $(DISCOUNT_DIR)/BOOT/IMAGES
+	@if [ -d "media/boot_images" ] && [ "$$(ls -A media/boot_images)" ]; then \
+		cp media/boot_images/* "$(DISCOUNT_DIR)/BOOT/IMAGES/"; \
+	fi
 	cp $(MAIN_GRP) $(DISCOUNT_DIR)/SYSTEM32/Main.grp
 	cp $(PROGMAN_INI) $(DISCOUNT_DIR)/SYSTEM32/progman.ini
 	cp $(KERNEL) $(DISCOUNT_DIR)/SYSTEM32/NTOSKRNL.EXE
@@ -100,7 +106,7 @@ $(WALLPAPER_STAMP): $(WALLPAPER_FILES) tools/prepare_wallpapers.py
 	python3 tools/prepare_wallpapers.py "$(WEB_DIR)" $(WALLPAPER_FILES)
 
 usb-image: iso
-	sh tools/make_usb_image.sh $(ISO_DIR) $(ISO_DIR)/boot/grub/grub.cfg discount-amd64-usb.img
+	sh tools/make_usb_image.sh $(ISO_DIR) $(ISO_DIR)/boot/grub/grub.cfg ntos-amd64-usb.img
 
 # Native AMD64 userland is kept separate while the existing 32-bit image is
 # retained as the compatibility/WOW layer.  This avoids silently replacing
@@ -312,3 +318,5 @@ $(BOOT_CDFS): drivers/cdfs/cdfs.c
 $(KERNEL): $(BOOT) $(OBJS) $(ISR) $(BOOT_SERIAL) $(BOOT_CDFS)
 	$(LD) -m elf_x86_64 -T kernel/arch/x86/linker64.ld -nostdlib -no-pie $^ -o $@
 
+clean:
+	rm -rf $(BUILD_DIR)

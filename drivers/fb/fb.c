@@ -924,8 +924,6 @@ static void fb_write_hw_rgb(int x, int y, uint32_t rgb) {
 }
 
 void FbInit(void *mb_info_ptr) {
-    (void)mb_info_ptr;
-
     use_framebuffer = 0;
     svga_active = 0;
     svga_fifo = 0;
@@ -938,16 +936,51 @@ void FbInit(void *mb_info_ptr) {
     bga_page_flip = 0;
     bga_display_page = 0;
     bga_pages_initialized = 0;
-    fb_width = 640;
-    fb_height = 480;
+    fb_width = 1024;
+    fb_height = 768;
     fb_reset_dirty();
 
-    if (fb_try_bga_mode(800, 600, 32) || fb_try_bga_mode(640, 480, 32) ||
-        fb_try_vmware_mode(800, 600, 32) || fb_try_vmware_mode(640, 480, 32)) {
-        SerialPutString("[FB] Native software compositor active\r\n");
+    if (fb_try_bga_mode(1024, 768, 32) || fb_try_bga_mode(800, 600, 32) || fb_try_bga_mode(640, 480, 32) ||
+        fb_try_vmware_mode(1024, 768, 32) || fb_try_vmware_mode(800, 600, 32) || fb_try_vmware_mode(640, 480, 32)) {
+        SerialPutString("[FB] Native software compositor active (BGA/SVGA)\r\n");
         FbTtfLoad("/DISCOUNT/SYSTEM32/FONTS/TAHOMA.TTF");
         FbSwapBuffers();
         return;
+    }
+
+    if (mb_info_ptr) {
+        /* Define a minimal multiboot info struct layout locally since we don't have the header here, 
+           or we can just cast it if we define it. The struct layout matches MULTIBOOT_INFO. */
+        struct {
+            uint32_t flags, mem_lower, mem_upper, boot_device, cmdline;
+            uint32_t mods_count, mods_addr;
+            uint8_t syms[16];
+            uint32_t mmap_length, mmap_addr, drives_length, drives_addr;
+            uint32_t config_table, boot_loader_name, apm_table;
+            uint32_t vbe_control_info, vbe_mode_info;
+            uint16_t vbe_mode, vbe_interface_seg, vbe_interface_off, vbe_interface_len;
+            uint64_t framebuffer_addr;
+            uint32_t framebuffer_pitch, framebuffer_width, framebuffer_height;
+            uint8_t framebuffer_bpp, framebuffer_type;
+        } __attribute__((packed)) *mbi = mb_info_ptr;
+
+        if ((mbi->flags & (1U << 12)) && mbi->framebuffer_type == 1 && mbi->framebuffer_bpp >= 15 && mbi->framebuffer_bpp <= 32) {
+            fb_width = mbi->framebuffer_width;
+            fb_height = mbi->framebuffer_height;
+            fb_pitch = mbi->framebuffer_pitch;
+            fb_bpp = mbi->framebuffer_bpp;
+            fb_addr = (uint8_t*)(uintptr_t)mbi->framebuffer_addr;
+            fb_present_addr = fb_addr;
+            use_framebuffer = 1;
+            bga_page_flip = 0;
+            
+            if (fb_alloc_surfaces(fb_width * fb_height)) {
+                SerialPutString("[FB] Multiboot Framebuffer compositor active\r\n");
+                FbTtfLoad("/DISCOUNT/SYSTEM32/FONTS/TAHOMA.TTF");
+                FbSwapBuffers();
+                return;
+            }
+        }
     }
 
     SerialPutString("[FB] Falling back to VGA\r\n");

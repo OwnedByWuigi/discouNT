@@ -11,8 +11,8 @@ align 4
     dd 0    ; entry_addr
     
     dd 1    ; mode_type: 1 = graphics mode
-    dd 640  ; requested width
-    dd 480  ; requested height
+    dd 1024 ; requested width
+    dd 768  ; requested height
     dd 32   ; requested depth
 
 section .text

@@ -19,6 +19,8 @@
 #include "ahci.h"
 #include "fat32.h"
 #include "core/setup.h"
+#include "core/boot_anim.h"
+#include "core/early_fb.h"
 
 extern void WdfPlatformInitialize(void);
 
@@ -115,7 +117,7 @@ static void ShowBootScreen(void *mb_info_ptr) {
     }
 
     HalClearScreen(0x1F);
-    BootPutAt(0, 0, DISCOUNT_NAME " (Version " DISCOUNT_VERSION ")", 0x1F);
+    BootPutAt(0, 0, DISCOUNT_NAME " (Version " DISCOUNT_VERSION ") //legamer patch", 0x1F);
 
     line2[0] = 0;
     itoa((int)cpu_cores, numbuf, 10);
@@ -143,39 +145,78 @@ void kmain(uint32_t magic, void *mb_info_ptr) {
     SerialSetScreenDebugEnabled(screen_debug);
     SerialInit();
     SerialPutString("\r\n========================================\r\n");
-    SerialPutString("  " DISCOUNT_NAME "\r\n");
-    SerialPutString("========================================\r\n\r\n");
+    SerialPutString("  " DISCOUNT_NAME "TEST BUILD\r\n");
+    SerialPutString("========================================\r\n");
     
     HalConfigureBootDisplay(mb_info_ptr);
     HalInitialize();
     MmInitialize(mb_info_ptr);
     IdtInitialize();
-    /* The normal status screen clears VGA text memory.  In screen-debug mode
-       that memory is the debug console, so leave its log intact. */
-    if (!screen_debug) ShowBootScreen(mb_info_ptr);
-    
+
+    /* --- Early framebuffer init (moved up from BootAnimInit) --- */
+    EarlyFbInit(mb_info_ptr);
+    if (EarlyFbIsActive()) {
+        EarlyFbFillRect(0, 0, EarlyFbGetWidth(), EarlyFbGetHeight(), 0x000B0F19);
+        EarlyFbSwapBuffers();
+    }
+    SerialDebugInfo("Framebuffer initialized");
+
+    /* Show VGA text boot screen only if no framebuffer */
+    if (!EarlyFbIsActive() && !screen_debug) {
+        ShowBootScreen(mb_info_ptr);
+    }
+
+    SerialDebugInfo("Initializing Object Manager");
     ObInit();
+    SerialDebugInfo("Initializing I/O Manager");
     IoInit();
+    SerialDebugInfo("Initializing Kernel Executive");
     KeInit();
     WdfPlatformInitialize();
     KeAttachCurrentThread("KernelMain");
+
+    SerialDebugInfo("Probing storage devices");
     if (IdeBootInitialize() && !setup_mode) Fat32Initialize("Harddisk0");
     if (!Fat32IsMounted() && AhciBootInitialize() && !setup_mode)
         Fat32Initialize("SataDisk0");
     if (UsbBootInitialize() && !Fat32IsMounted() && !setup_mode) Fat32Initialize("UsbDisk0");
     if (!Fat32IsMounted()) CdfsInit();
+
+    /* --- Boot Animation Phase 1: Opening --- */
+    /* PNGs are loaded from CDFS, so this MUST happen after CdfsInit */
+    if (!screen_debug) {
+        if (EarlyFbIsActive()) BootAnimSetDebugMode(0);
+        BootAnimInit(mb_info_ptr);
+    } else {
+        if (EarlyFbIsActive()) BootAnimSetDebugMode(1);
+        BootAnimInit(mb_info_ptr);
+    }
+
+
+    SerialDebugInfo("Loading drivers");
     DriverLoadAll(mb_info_ptr);
+
+    /* Show a loading frame after drivers are loaded */
+    BootAnimStep(BOOT_ANIM_STATE_LOADING);
+
+    SerialDebugInfo("Initializing keyboard");
     KeyboardInit();
     if (setup_mode) SetupRun();
+
 #if defined(__x86_64__)
     /* The current NIC backends still contain 32-bit MMIO/PCI assumptions.
        Do not let their probe trap or stall the native boot before CSRSS. */
-    SerialPutString("[NET] AMD64 NIC probe deferred\r\n");
+    SerialDebugInfo("AMD64 NIC probe deferred");
 #else
-    SerialPutString("[BOOT] Starting network initialization\r\n");
+    SerialDebugInfo("Starting network initialization");
     NetInit();
-    SerialPutString("[BOOT] Network initialization complete\r\n");
+    SerialDebugInfo("Network initialization complete");
 #endif
+
+    /* --- Boot Animation Phase 3: Closing (blocks until done) --- */
+    BootAnimWaitCompletion();
+
+    SerialDebugInfo("Starting Session Manager Subsystem");
     SubsystemInit(mb_info_ptr);
     SubsystemLaunchSmss();
 
