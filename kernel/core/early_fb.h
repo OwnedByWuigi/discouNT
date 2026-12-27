@@ -11,6 +11,7 @@ int  EarlyFbGetWidth(void);
 int  EarlyFbGetHeight(void);
 void EarlyFbPutPixel(int x, int y, uint32_t rgb);
 void EarlyFbFillRect(int x, int y, int w, int h, uint32_t rgb);
+void EarlyFbDrawImageCentered(const uint32_t *pixels, int img_w, int img_h);
 void EarlyFbSwapBuffers(void);
 void EarlyFbDrawStringTransparent(int x, int y, const char *str, uint32_t color);
 void EarlyFbShutdown(void);

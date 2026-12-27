@@ -95,7 +95,9 @@ KERNEL_CORE_SRCS := \
 	drivers/ide/ide.c \
 	drivers/ahci/ahci.c \
 	drivers/usb/usb.c \
-	drivers/usb/usb_msc.c \
+	drivers/usb/device.c \
+	drivers/usb/hid.c \
+	drivers/usb/msc.c \
 	drivers/usb/uhci.c \
 	drivers/usb/ohci.c \
 	drivers/usb/ehci.c \
@@ -480,9 +482,9 @@ $(FB_SYS): drivers/fb/fb.c drivers/module_entry.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) -m32 -ffreestanding -nostdlib -nostartfiles -fno-builtin -fno-stack-protector -fPIC -shared -Wl,-Bsymbolic -Wl,-e,DriverEntry -o $@ drivers/fb/fb.c drivers/fb/ttf.c drivers/module_entry.c
 
-USB_SOURCES := drivers/usb/usb.c drivers/usb/usb_msc.c drivers/usb/uhci.c drivers/usb/ohci.c drivers/usb/ehci.c drivers/usb/xhci.c
+USB_SOURCES := drivers/usb/usb.c drivers/usb/device.c drivers/usb/hid.c drivers/usb/msc.c drivers/usb/uhci.c drivers/usb/ohci.c drivers/usb/ehci.c drivers/usb/xhci.c
 
-$(USB_SYS): $(USB_SOURCES) drivers/usb/usb.h drivers/usb/usb_internal.h drivers/usb/usb_msc.h
+$(USB_SYS): $(USB_SOURCES) drivers/usb/usb.h drivers/usb/hc.h drivers/usb/device.h drivers/usb/hid.h drivers/usb/msc.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) -m32 -ffreestanding -nostdlib -nostartfiles -fno-builtin -fno-stack-protector -fPIC -shared -Wl,-Bsymbolic -Wl,-e,DriverEntry -o $@ $(USB_SOURCES)
 

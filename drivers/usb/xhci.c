@@ -1,563 +1,275 @@
-#include "usb_internal.h"
+#include "hc.h"
 #include "cpu.h"
-#include "usb_msc.h"
-#include "mm/vmm.h"
-#include "core/util.h"
-#include "serial.h"
-#include "input.h"
 
-#define XHCI_PAGE_SIZE 4096U
-#define XHCI_MAX_DEVICES 8
-#define XHCI_RING_TRBS 256
-#define XHCI_CMD_RUN 1U
-#define XHCI_CMD_RESET 2U
-#define XHCI_STS_HALTED 1U
-#define XHCI_STS_CNR 0x800U
-#define XHCI_PORTSC 0x400U
-#define XHCI_PORT_STRIDE 0x10U
-#define XHCI_PORT_CCS 1U
-#define XHCI_PORT_PED 2U
-#define XHCI_PORT_RESET 0x10U
-#define XHCI_PORT_CHANGES 0x00FE0000U
-#define XHCI_TRB_CYCLE 1U
-#define XHCI_TRB_IOC 0x20U
-#define XHCI_TRB_IDT 0x40U
-#define XHCI_TRB_TYPE(n) ((uint32_t)(n) << 10)
-#define XHCI_COMPLETION_SUCCESS 1U
-#define USB_DESC_DEVICE 1
-#define USB_DESC_CONFIGURATION 2
-#define USB_DESC_INTERFACE 4
-#define USB_DESC_ENDPOINT 5
-#define USB_CLASS_MASS_STORAGE 8
-#define USB_CLASS_HID 3
-#define USB_HID_KEYBOARD 1
-#define USB_HID_MOUSE 2
-
-typedef struct __attribute__((packed)) {
-    uint64_t parameter;
-    uint32_t status;
-    uint32_t control;
-} XHCI_TRB;
-
-typedef struct __attribute__((packed)) {
-    uint64_t address;
-    uint32_t size;
-    uint32_t reserved;
-} XHCI_ERST_ENTRY;
-
+#define XHCI_WAIT 3000000u
+/* Let the controller's USB transaction timeout fire and post its completion
+   event before software reports a timeout. Success still returns immediately. */
+#define XHCI_TRANSFER_WAIT 1000000000u
+#define XHCI_PORT_WAIT 50000000u
+#define XHCI_SLOTS 8u
+#define XHCI_CONTROLLERS 4u
+#define XHCI_SCRATCHPADS 64u
+#define XHCI_RING_TRBS 16u
+#define XHCI_PORT_CHANGE_MASK (0x7fu<<17)
+#define XHCI_PORT_POWER (1u<<9)
+typedef struct {uint32_t d[4];} xhci_trb;
+typedef struct {_Alignas(64) uint64_t address;uint32_t size,reserved;} xhci_erst;
 typedef struct {
-    XHCI_TRB *trbs;
-    uint16_t enqueue;
-    uint8_t cycle;
-} XHCI_RING;
+    _Alignas(64) uint64_t dcbaa[256];
+    _Alignas(64) xhci_trb command[256];
+    _Alignas(64) xhci_trb event[256];
+    _Alignas(64) xhci_erst erst;
+    _Alignas(64) uint32_t output[XHCI_SLOTS][32*16];
+    _Alignas(64) uint32_t input[XHCI_SLOTS][34*16];
+    _Alignas(64) xhci_trb rings[XHCI_SLOTS][32][XHCI_RING_TRBS];
+    _Alignas(64) uint64_t scratch_array[XHCI_SCRATCHPADS];
+    uint16_t cmd_index,event_index,ring_index[XHCI_SLOTS][32];
+    uint8_t context_words;
+    uint8_t cmd_cycle,event_cycle,ring_cycle[XHCI_SLOTS][32],enabled_slots;
+    uint8_t speed[XHCI_SLOTS+1],address[XHCI_SLOTS+1];uint16_t mps[XHCI_SLOTS+1];
+    uint32_t endpoint_mask[XHCI_SLOTS+1];
+    uint8_t slot_for_address[128];
+    uint8_t pending[XHCI_SLOTS+1][32],completed[XHCI_SLOTS+1][32];
+    int8_t transfer_status[XHCI_SLOTS+1][32];uint32_t transfer_actual[XHCI_SLOTS+1][32],transfer_length[XHCI_SLOTS+1][32];
+} xhci_state;
+static xhci_state state[XHCI_CONTROLLERS];
+/* Shared pool supports the full maximum for one controller without wasting RAM. */
+static uint32_t scratch_pool_used;
+static uint8_t scratch_pages[XHCI_SCRATCHPADS][4096]
+    __attribute__((aligned(4096),section(".bss.noinit")));
 
-typedef struct _XHCI_STATE XHCI_STATE;
-typedef struct {
-    XHCI_STATE *host;
-    uint8_t slot_id, port, speed, configured;
-    uint8_t bulk_in, bulk_out, bulk_in_dci, bulk_out_dci;
-    uint16_t bulk_in_packet, bulk_out_packet;
-    uint8_t hid_protocol, hid_interface, hid_in, hid_in_dci;
-    uint8_t hid_seen_input;
-    uint16_t hid_in_packet;
-    uint8_t hid_report[16], hid_previous[8];
-    XHCI_TRB *hid_pending;
-    void *output_context, *input_context;
-    XHCI_RING ep0, in_ring, out_ring, hid_ring;
-} XHCI_DEVICE;
-
-struct _XHCI_STATE {
-    USB_CONTROLLER *controller;
-    uintptr_t operational, runtime, doorbells;
-    uint8_t context_size, event_cycle;
-    uint16_t event_dequeue;
-    uint32_t max_slots;
-    uint64_t *dcbaa;
-    XHCI_RING command;
-    XHCI_TRB *events;
-    XHCI_ERST_ENTRY *erst;
-    XHCI_DEVICE devices[XHCI_MAX_DEVICES];
-    uint8_t device_count;
-    uint32_t enumerated_ports;
-};
-
-static uintptr_t physical(const void *p) { return VmmGetPhysicalAddress(p); }
-static uint32_t physical_high(const void *p) {
-    return (uint32_t)((uint64_t)physical(p) >> 32);
+static void pause_short(void){CpuRelax();}
+static void store_fence(void){
+#if defined(__loongarch64)
+    __asm__ volatile("dbar 0" ::: "memory");
+#else
+    __asm__ volatile("sfence" ::: "memory");
+#endif
 }
-static void *dma_page(void) {
-    void *page = VmmAllocatePages(1);
-    if (page) memset(page, 0, XHCI_PAGE_SIZE);
-    return page;
+static void load_fence(void){
+#if defined(__loongarch64)
+    __asm__ volatile("dbar 0" ::: "memory");
+#else
+    __asm__ volatile("lfence" ::: "memory");
+#endif
+}
+static volatile uint32_t*cap(usb_controller*c){return(volatile uint32_t*)(uintptr_t)c->base;}
+static uint32_t caplen(usb_controller*c){return cap(c)[0]&0xffu;}
+static volatile uint32_t*op(usb_controller*c){return(volatile uint32_t*)(uintptr_t)(c->base+caplen(c));}
+static volatile uint32_t*runtime(usb_controller*c){return(volatile uint32_t*)(uintptr_t)(c->base+(cap(c)[6]&~0x1fu));}
+static volatile uint32_t*doorbells(usb_controller*c){return(volatile uint32_t*)(uintptr_t)(c->base+(cap(c)[5]&~3u));}
+/* Publish DMA ring writes before notifying the controller, then drain the
+   posted PCI write as Linux does for xHCI doorbells. */
+static void ring_doorbell(usb_controller*c,uint8_t slot,uint32_t value){
+    store_fence();
+    volatile uint32_t*d=&doorbells(c)[slot];*d=value;(void)*d;
+}
+static int wait_mask(volatile uint32_t*r,uint32_t mask,uint32_t value){for(uint32_t i=0;i<XHCI_WAIT;i++){if((*r&mask)==value)return 1;pause_short();}return 0;}
+static int wait_any_mask(volatile uint32_t*r,uint32_t mask){for(uint32_t i=0;i<XHCI_PORT_WAIT;i++){if(*r&mask)return 1;pause_short();}return 0;}
+static uint32_t*input_context(xhci_state*s,uint8_t slot,uint8_t ctx){return &s->input[slot-1][(uint32_t)ctx*s->context_words];}
+static uint32_t*output_context(xhci_state*s,uint8_t slot,uint8_t ctx){return &s->output[slot-1][(uint32_t)ctx*s->context_words];}
+static uint8_t xhci_interval(uint8_t speed,uint8_t interval){if(!interval)interval=1;
+    if(speed>=3)return interval>16?15:(uint8_t)(interval-1);uint8_t lg=0,v=1;while(v<interval&&lg<10){v<<=1;lg++;}return(uint8_t)(lg+3);}
+
+uint32_t usb_xhci_ports(usb_controller*c){volatile uint32_t*r=op(c);uint32_t a=0,b=0,n=c->ports;if(n>32)n=32;
+    for(uint32_t i=0;i<n;i++){uint32_t s=r[0x400/4+i*4];if(s&1)a|=1u<<i;if(s&2)b|=1u<<i;}c->connected_ports=a;c->enabled_ports=b;return a;}
+
+static int try_event(usb_controller*c,xhci_trb*out){xhci_state*s=&state[c->slot];volatile uint32_t*ir=runtime(c)+0x20/4;
+    volatile xhci_trb*e=&s->event[s->event_index];uint32_t control=e->d[3];if((control&1u)!=s->event_cycle)return 0;
+    load_fence();out->d[0]=e->d[0];out->d[1]=e->d[1];out->d[2]=e->d[2];out->d[3]=control;
+    s->event_index++;if(s->event_index==256){s->event_index=0;s->event_cycle^=1;}
+    uintptr_t dequeue=(uintptr_t)&s->event[s->event_index];ir[6]=(uint32_t)(dequeue|8u);ir[7]=0;return 1;
+}
+static void dispatch_event(usb_controller*c,const xhci_trb*e){xhci_state*s=&state[c->slot];
+    if(((e->d[3]>>10)&0x3fu)==32u){uint8_t slot=(uint8_t)(e->d[3]>>24),ep=(uint8_t)((e->d[3]>>16)&31u);
+        if(slot<=XHCI_SLOTS&&ep<32&&s->pending[slot][ep]){uint8_t code=(uint8_t)(e->d[2]>>24);uint32_t residual=e->d[2]&0xffffffu;
+            s->transfer_status[slot][ep]=(code==1||code==13)?0:-1;s->transfer_actual[slot][ep]=residual<=s->transfer_length[slot][ep]?s->transfer_length[slot][ep]-residual:0;s->completed[slot][ep]=1;}}
+}
+static int next_event_type(usb_controller*c,uint8_t wanted,xhci_trb*out){for(uint32_t n=0;n<XHCI_WAIT;n++){
+    xhci_trb e;if(try_event(c,&e)){uint8_t type=(uint8_t)((e.d[3]>>10)&0x3fu);
+        if(type==wanted){*out=e;return 1;}dispatch_event(c,&e);
+    }pause_short();}return 0;
+}
+static int next_transfer_event(usb_controller*c,xhci_trb*out,const xhci_trb*final_trb,const xhci_trb*short_trb){for(uint32_t n=0;n<XHCI_TRANSFER_WAIT;n++){
+    xhci_trb e;if(try_event(c,&e)){uint8_t type=(uint8_t)((e.d[3]>>10)&0x3fu);
+        if(type==32){
+            if(final_trb){uint64_t reported=(uint64_t)e.d[0]|((uint64_t)e.d[1]<<32);uint8_t code=(uint8_t)(e.d[2]>>24);
+                uint64_t trb_pointer=reported&~15ull;
+                if(trb_pointer!=(uint64_t)(uintptr_t)final_trb&&(code==1||code==13)){
+                    if(code==13&&short_trb&&trb_pointer==(uint64_t)(uintptr_t)short_trb)
+                        usb_trace("USB: short data packet received; waiting for status stage\n");
+                    dispatch_event(c,&e);continue;}}
+            *out=e;return 1;
+        }dispatch_event(c,&e);
+    }pause_short();}return 0;
+}
+static int command(usb_controller*c,uint8_t type,uint32_t p0,uint32_t p1,uint32_t p2,uint32_t control,uint8_t*slot){
+    c->last_command_type=type;c->last_command_error=0;c->last_command_code=0;
+    xhci_state*s=&state[c->slot];uint16_t i=s->cmd_index;xhci_trb*t=&s->command[i];uint32_t cycle=s->cmd_cycle;
+    t->d[0]=p0;t->d[1]=p1;t->d[2]=p2;t->d[3]=(control&~1u)|((uint32_t)type<<10)|cycle;
+    __asm__ volatile("":::"memory");i++;if(i==255){xhci_trb*l=&s->command[255];l->d[0]=(uint32_t)(uintptr_t)&s->command[0];l->d[1]=0;l->d[2]=0;l->d[3]=(6u<<10)|(1u<<1)|cycle;s->cmd_index=0;s->cmd_cycle^=1;}else s->cmd_index=i;
+    ring_doorbell(c,0,0);xhci_trb e;if(!next_event_type(c,33,&e)){c->last_command_error=1;return-1;}
+    c->last_command_code=(uint8_t)(e.d[2]>>24);
+    if(((e.d[2]>>24)&0xffu)!=1u){c->last_command_error=2;return-1;}
+    if(slot)*slot=(uint8_t)(e.d[3]>>24);return 0;
+}
+static void init_ring(xhci_state*s,uint8_t slot,uint8_t epid){xhci_trb*r=s->rings[slot-1][epid-1];
+    s->ring_index[slot-1][epid-1]=0;s->ring_cycle[slot-1][epid-1]=1;
+    r[15].d[0]=(uint32_t)(uintptr_t)&r[0];r[15].d[1]=0;r[15].d[2]=0;r[15].d[3]=(6u<<10)|(1u<<1)|1u;
+}
+static xhci_trb*push_ring(xhci_state*s,uint8_t slot,uint8_t epid,uint32_t d0,uint32_t d1,uint32_t d2,uint32_t control,int publish){
+    uint16_t*i=&s->ring_index[slot-1][epid-1];uint8_t*cycle=&s->ring_cycle[slot-1][epid-1];xhci_trb*r=s->rings[slot-1][epid-1];
+    xhci_trb*queued=&r[*i];queued->d[0]=d0;queued->d[1]=d1;queued->d[2]=d2;queued->d[3]=(control&~1u)|(*cycle^(publish?0u:1u));__asm__ volatile("":::"memory");
+    (*i)++;if(*i==15){r[15].d[3]=(6u<<10)|(1u<<1)|*cycle;*i=0;*cycle^=1;}
+    return queued;
+}
+static void write_endpoint_context(xhci_state*s,uint8_t slot,uint8_t epid,uint8_t type,uint16_t packet,uint8_t interval){
+    uint32_t*ctx=input_context(s,slot,(uint8_t)(epid+1));for(uint32_t i=0;i<8;i++)ctx[i]=0;
+    ctx[0]=(uint32_t)interval<<16;ctx[1]=(3u<<1)|((uint32_t)type<<3)|((uint32_t)packet<<16);
+    uint64_t ring=(uint32_t)(uintptr_t)s->rings[slot-1][epid-1];ctx[2]=(uint32_t)ring|1u;ctx[3]=(uint32_t)(ring>>32);ctx[4]=8;
+}
+static int configure_endpoint(usb_controller*c,uint8_t slot,uint8_t epid,uint8_t type,uint16_t packet,uint8_t interval){
+    xhci_state*s=&state[c->slot];uint32_t*ctrl=input_context(s,slot,0);for(uint32_t i=0;i<8;i++)ctrl[i]=0;
+    ctrl[1]=1u|(1u<<epid);uint32_t*sc=input_context(s,slot,1);uint32_t*old=output_context(s,slot,0);
+    for(uint32_t i=0;i<8;i++)sc[i]=old[i];uint32_t entries=old[0]>>27;if(epid>entries)sc[0]=(sc[0]&~(31u<<27))|((uint32_t)epid<<27);
+    /* Configure Endpoint installs this ring with DCS=1. Initialize its
+       producer cycle and Link TRB to the same state before the controller
+       can consume transfers from the endpoint. EP0 is initialized during
+       Address Device; non-control endpoint rings are not. */
+    init_ring(s,slot,epid);
+    write_endpoint_context(s,slot,epid,type,packet,interval);
+    uint64_t input=(uint32_t)(uintptr_t)s->input[slot-1];if(command(c,12,(uint32_t)input,(uint32_t)(input>>32),0,(uint32_t)slot<<24,0))return-1;
+    s->endpoint_mask[slot]|=1u<<epid;return 0;
+}
+static int evaluate_ep0(usb_controller*c,uint8_t slot,uint16_t packet){xhci_state*s=&state[c->slot];uint32_t*ctrl=input_context(s,slot,0);for(uint32_t i=0;i<8;i++)ctrl[i]=0;
+    ctrl[1]=1u<<1;uint32_t*ep=input_context(s,slot,2);uint32_t*out=output_context(s,slot,1);for(uint32_t i=0;i<8;i++)ep[i]=out[i];ep[1]=(ep[1]&0xffffu)|((uint32_t)packet<<16);
+    uint64_t input=(uint32_t)(uintptr_t)s->input[slot-1];if(command(c,13,(uint32_t)input,(uint32_t)(input>>32),0,(uint32_t)slot<<24,0))return-1;s->mps[slot]=packet;return 0;}
+
+static void legacy_handoff(usb_controller*c){
+    /* xECP is HCCPARAMS1[31:16] at capability offset 0x10 (DWORD 4). */
+    uint32_t xecp=cap(c)[4]>>16;if(!xecp)return;uint32_t offset=xecp*4u;
+    for(uint32_t n=0;offset&&n<64;n++){volatile uint32_t*p=(volatile uint32_t*)(uintptr_t)(c->base+offset);uint32_t v=*p;
+        if((v&255u)==1u){p[0]=v|(1u<<24);p[1]=0;for(uint32_t i=0;i<XHCI_WAIT;i++){if(!(p[0]&(1u<<16)))break;pause_short();}break;}offset=((v>>8)&255u)*4u;}}
+int usb_xhci_start(usb_controller*c){if(!c||c->slot>=XHCI_CONTROLLERS||c->kind!=USB_CONTROLLER_XHCI)return-1;
+    legacy_handoff(c);
+    xhci_state*s=&state[c->slot];volatile uint32_t*o=op(c);volatile uint32_t*sts=o+1;
+    /* CSZ is HCCPARAMS1[2], not HCSPARAMS3. */
+    s->context_words=(cap(c)[4]&(1u<<2))?16:8;
+    c->start_error=0;
+    o[0]&=~1u;if(!wait_mask(sts,1u,1u)){c->start_error=1;return-1;}
+    o[0]|=2u;if(!wait_mask(&o[0],2u,0)){c->start_error=2;return-1;}
+    if(!wait_mask(sts,1u<<11,0)){c->start_error=3;return-1;}
+    uint32_t maxslots=cap(c)[1]&0xffu;if(maxslots>XHCI_SLOTS)maxslots=XHCI_SLOTS;if(!maxslots){c->start_error=4;return-1;}
+    s->cmd_index=s->event_index=0;s->cmd_cycle=s->event_cycle=1;
+    s->command[255].d[0]=(uint32_t)(uintptr_t)&s->command[0];s->command[255].d[1]=0;s->command[255].d[2]=0;s->command[255].d[3]=(6u<<10)|(1u<<1)|1u;
+    s->erst.address=(uintptr_t)s->event;s->erst.size=256;s->erst.reserved=0;
+    volatile uint32_t*rt=runtime(c);volatile uint32_t*ir=rt+0x20/4;ir[0]=0;ir[1]=0;ir[2]=1;ir[4]=(uint32_t)(uintptr_t)&s->erst;ir[5]=0;
+    ir[6]=(uint32_t)(uintptr_t)&s->event[0]|8u;ir[7]=0;
+    uint32_t scratch_count=(((cap(c)[2]>>21)&31u)<<5)|((cap(c)[2]>>27)&31u);
+    if(scratch_count>XHCI_SCRATCHPADS-scratch_pool_used){c->start_error=5;return-1;}
+    if(scratch_count){for(uint32_t i=0;i<scratch_count;i++)s->scratch_array[i]=(uintptr_t)scratch_pages[scratch_pool_used+i];scratch_pool_used+=scratch_count;s->dcbaa[0]=(uintptr_t)s->scratch_array;}
+    o[2]=1;o[6]=(uint32_t)(uintptr_t)s->command|1u;o[7]=0;o[12]=(uint32_t)(uintptr_t)s->dcbaa;o[13]=0;o[14]=maxslots;
+    __asm__ volatile("":::"memory");o[0]|=1u;if(!wait_mask(sts,1u,0)){c->start_error=6;return-1;}
+    c->ready=1;(void)usb_xhci_ports(c);return 0;
 }
 
-static int wait_bits(uintptr_t base, uint32_t offset, uint32_t mask, int set) {
-    for (uint32_t timeout = 0; timeout < 2000000; ++timeout) {
-        if (!!(UsbMmioRead32(base, offset) & mask) == !!set) return 1;
-        CpuRelax();
-    }
-    return 0;
-}
-
-static void legacy_handoff(USB_CONTROLLER *controller, uint32_t hcc) {
-    uint32_t offset = ((hcc >> 16) & 0xFFFFU) * 4;
-    while (offset >= 0x40 && offset < 0x10000) {
-        uint32_t value = UsbMmioRead32(controller->base, offset);
-        if ((value & 0xFFU) == 1) {
-            UsbMmioWrite32(controller->base, offset, value | (1U << 24));
-            for (uint32_t timeout = 0; timeout < 100000; ++timeout)
-                if (!(UsbMmioRead32(controller->base, offset) & (1U << 16))) break;
-            UsbMmioWrite32(controller->base, offset + 4, 0);
-            return;
+int usb_xhci_prepare_port(usb_controller*c,uint32_t port,uint8_t*address,uint16_t*packet,uint8_t*low){
+    if(!c||!c->ready||port>=c->ports||!address||!packet||!low)return-1;c->port_error_stage=0;xhci_state*s=&state[c->slot];volatile uint32_t*o=op(c);
+    volatile uint32_t*p=&o[0x400/4+port*4];uint32_t ps=*p;if(!(ps&1u))return-1;uint8_t speed=(uint8_t)((ps>>10)&15u);
+    /* PORTSC is mixed-semantics: never echo PED (writing 1 disables the port),
+       reset strobes, LWS, or stale RW1C change flags. */
+    uint32_t write=(ps&XHCI_PORT_POWER)|(ps&XHCI_PORT_CHANGE_MASK)|XHCI_PORT_POWER;
+    write|=speed>=4?(1u<<31):(1u<<4);
+    *p=write;
+    uint32_t reset_changes=speed>=4?((1u<<19)|(1u<<21)):(1u<<21);
+    if(!wait_any_mask(p,reset_changes)){c->port_error_stage=1;return-1;}
+    ps=*p;
+    *p=(ps&XHCI_PORT_POWER)|(ps&XHCI_PORT_CHANGE_MASK);
+    if(!(ps&2u)){c->port_error_stage=2;return-1;}
+    /* A SuperSpeed warm-reset completion can precede the link reaching U0.
+       Do not address the device or issue its first control TD while the link
+       is still in Recovery/Polling. */
+    if(speed>=4){
+        uint32_t ready=0;
+        for(uint32_t wait=0;wait<XHCI_PORT_WAIT;wait++){
+            ps=*p;
+            if(!(ps&1u)){c->port_error_stage=6;return-1;}
+            if((ps&2u)&&((ps>>5)&15u)==0){ready=1;break;}
+            pause_short();
         }
-        uint32_t next = (value >> 8) & 0xFFU;
-        if (!next) return;
-        offset += next * 4;
+        if(!ready){c->port_error_stage=7;return-1;}
     }
+    uint8_t slot=0;
+    if(command(c,9,0,0,0,0,&slot)||!slot||slot>XHCI_SLOTS){c->port_error_stage=3;return-1;}
+    s->enabled_slots++;s->speed[slot]=speed;s->mps[slot]=(speed==2)?8:(speed==3?64:(speed>=4?512:8));init_ring(s,slot,1);
+    uint32_t*ctrl=input_context(s,slot,0);for(uint32_t i=0;i<8;i++)ctrl[i]=0;ctrl[1]=3;
+    uint32_t*sc=input_context(s,slot,1);for(uint32_t i=0;i<8;i++)sc[i]=0;sc[0]=((uint32_t)speed<<20)|(1u<<27);sc[1]=(port+1u)<<16;
+    uint32_t*ep=input_context(s,slot,2);for(uint32_t i=0;i<8;i++)ep[i]=0;ep[1]=(3u<<1)|(4u<<3)|((uint32_t)s->mps[slot]<<16);
+    uint64_t ring=(uint32_t)(uintptr_t)s->rings[slot-1][0];ep[2]=(uint32_t)ring|1u;ep[3]=(uint32_t)(ring>>32);ep[4]=8;
+    uintptr_t out=(uintptr_t)s->output[slot-1];s->dcbaa[slot]=out;
+    uint64_t input=(uint32_t)(uintptr_t)s->input[slot-1];if(command(c,11,(uint32_t)input,(uint32_t)(input>>32),0,(uint32_t)slot<<24,0)){c->port_error_stage=4;return-1;}
+    uint8_t addr=(uint8_t)(output_context(s,slot,0)[3]&0xffu);if(!addr){c->port_error_stage=5;return-1;}s->address[slot]=addr;s->slot_for_address[addr]=slot;
+    *address=addr;*packet=s->mps[slot];*low=(uint8_t)(speed==2);return 0;
 }
 
-static int ring_allocate(XHCI_RING *ring) {
-    ring->trbs = (XHCI_TRB *)dma_page();
-    ring->enqueue = 0;
-    ring->cycle = 1;
-    if (!ring->trbs) return 0;
-    ring->trbs[XHCI_RING_TRBS - 1].parameter = physical(ring->trbs);
-    ring->trbs[XHCI_RING_TRBS - 1].control = XHCI_TRB_TYPE(6) | 2 | 1;
-    return 1;
-}
-
-static XHCI_TRB *ring_push(XHCI_RING *ring, uint64_t parameter,
-                           uint32_t status, uint32_t control) {
-    XHCI_TRB *trb = &ring->trbs[ring->enqueue];
-    trb->parameter = parameter;
-    trb->status = status;
-    trb->control = control | ring->cycle;
-    CpuMemoryBarrier();
-    if (++ring->enqueue == XHCI_RING_TRBS - 1) {
-        ring->trbs[XHCI_RING_TRBS - 1].control = XHCI_TRB_TYPE(6) | 2 | ring->cycle;
-        ring->enqueue = 0;
-        ring->cycle ^= 1;
-    }
-    return trb;
-}
-
-static int wait_event(XHCI_STATE *state, const XHCI_TRB *submitted,
-                      uint8_t event_type, uint8_t *slot_id) {
-    for (uint32_t timeout = 0; timeout < 4000000; ++timeout) {
-        XHCI_TRB *event = &state->events[state->event_dequeue];
-        if ((event->control & 1) == state->event_cycle) {
-            uint8_t type = (uint8_t)((event->control >> 10) & 0x3F);
-            uint8_t completion = (uint8_t)(event->status >> 24);
-            uint64_t wanted = submitted ? physical(submitted) : 0;
-            int match = type == event_type && (!submitted || (event->parameter & ~0xFULL) == (wanted & ~0xFULL));
-            if (slot_id) *slot_id = (uint8_t)(event->control >> 24);
-            if (++state->event_dequeue == XHCI_RING_TRBS) {
-                state->event_dequeue = 0;
-                state->event_cycle ^= 1;
-            }
-            uintptr_t interrupter = state->runtime + 0x20;
-            uint64_t dequeue = physical(&state->events[state->event_dequeue]) | (1ULL << 3);
-            UsbMmioWrite32(interrupter, 0x18, (uint32_t)dequeue);
-            UsbMmioWrite32(interrupter, 0x1C, (uint32_t)(dequeue >> 32));
-            if (match)
-                return completion == XHCI_COMPLETION_SUCCESS ||
-                       (event_type == 32 && completion == 13); /* short packet */
+int usb_xhci_transfer(usb_controller*c,uint8_t type,uint8_t address,uint8_t endpoint,uint16_t packet,uint8_t low,
+                      uint8_t interval,const uint8_t setup[8],void*data,uint32_t length,uint32_t*actual){
+    if(!c||!c->ready||!address||length>16384||(length&&!data))return-1;xhci_state*s=&state[c->slot];uint8_t slot=s->slot_for_address[address],epid=1;
+    if(!slot||slot>XHCI_SLOTS||s->address[slot]!=address)return-1;
+    uint8_t*control_dma=scratch_pool_used<XHCI_SCRATCHPADS?scratch_pages[scratch_pool_used]:0;
+    c->last_transfer_code=0;xhci_trb*final_trb=0,*short_trb=0;void*dma_data=data;
+    /* xHCI data buffers may not cross a 64 KiB boundary. Use an aligned,
+       boundary-safe page for synchronous control and small bulk transfers. */
+    int bounced=((type==0&&length<=2048u)||(type==1&&length<=4096u)||type==2)&&length&&control_dma;
+    int data_in=type==0?((setup[0]&0x80u)!=0):((endpoint&0x80u)!=0);
+    if(type==0){
+        if(bounced){dma_data=control_dma;usb_trace("USB: control data using boundary-safe DMA buffer\n");if(!data_in){const uint8_t*source=data;for(uint32_t i=0;i<length;i++)control_dma[i]=source[i];}}
+        if(packet!=s->mps[slot]&&evaluate_ep0(c,slot,packet)){c->last_transfer_code=0xfeu;return-1;}
+        uint32_t setup_value=(uint32_t)setup[0]|((uint32_t)setup[1]<<8)|((uint32_t)setup[2]<<16)|((uint32_t)setup[3]<<24);
+        uint32_t setup_index=(uint32_t)setup[4]|((uint32_t)setup[5]<<8)|((uint32_t)setup[6]<<16)|((uint32_t)setup[7]<<24);
+        /* xHCI requires Setup Stage TRB Length=8 for its immediate setup packet. */
+        uint32_t trt=length?((setup[0]&0x80u)?3u:2u):0u;
+        uint8_t first_cycle=s->ring_cycle[slot-1][epid-1];
+        xhci_trb*first=push_ring(s,slot,epid,setup_value,setup_index,8,(2u<<10)|(1u<<6)|(trt<<16),0);
+        if(length){
+            /* Match Linux xHCI control TDs: IN data TRBs request an event if
+               the device ends the descriptor with a short packet. */
+            uint32_t data_control=(3u<<10);
+            if(setup[0]&0x80u)data_control|=(1u<<16)|(1u<<2);
+            /* Linux counts packets remaining after this Data TRB. If the
+               descriptor length is shorter than one max packet, that count
+               remains one because the Status Stage follows the Data Stage. */
+            uint32_t max_packet=packet?packet:s->mps[slot];
+            uint32_t td_packets=max_packet?(length+max_packet-1u)/max_packet:0u;
+            uint32_t td_size=max_packet?td_packets-(length/max_packet):0u;
+            if(td_size>31u)td_size=31u;
+            short_trb=push_ring(s,slot,epid,(uint32_t)(uintptr_t)dma_data,0,
+                                length|(td_size<<17),data_control,1);
         }
-        CpuRelax();
+        uint32_t dir=(!length||!(setup[0]&0x80u))?1u:0u;final_trb=push_ring(s,slot,epid,0,0,0,(4u<<10)|(1u<<5)|(dir<<16),1);
+        /* Match Linux: keep the first TRB cycle invalid until every TRB in
+           this TD is ready, then publish it as the final DMA write. */
+        store_fence();first->d[3]=(first->d[3]&~1u)|first_cycle;
+    }else{
+        epid=(uint8_t)((endpoint&15u)*2u+((endpoint&0x80u)?1u:0u));if(!epid||epid>31)return-1;
+        if(bounced){dma_data=control_dma;if(data_in)usb_trace("USB: bulk input using boundary-safe DMA buffer\n");else{usb_trace("USB: bulk output using boundary-safe DMA buffer\n");const uint8_t*source=data;for(uint32_t i=0;i<length;i++)control_dma[i]=source[i];}}
+        else if(type==1&&length&&(((uintptr_t)data&0xffffu)+length>0x10000u)){usb_trace("USB: xHCI bulk buffer crosses a 64 KiB boundary\n");return-1;}
+        if(!(s->endpoint_mask[slot]&(1u<<epid))){uint8_t eptype=type==1?((endpoint&0x80u)?6:2):((endpoint&0x80u)?7:3);
+            if(configure_endpoint(c,slot,epid,eptype,packet,type==2?xhci_interval(s->speed[slot],interval):0))return-1;}
+        if(!length){final_trb=push_ring(s,slot,epid,0,0,0,(1u<<10)|(1u<<5),1);}
+        else final_trb=push_ring(s,slot,epid,(uint32_t)(uintptr_t)dma_data,0,length,(1u<<10)|(1u<<5),1);
+        if(type==2)short_trb=final_trb;
     }
-    SerialPutString("[xHCI] Event timeout\r\n");
-    return 0;
-}
-
-static int command(XHCI_STATE *state, uint64_t parameter, uint32_t control,
-                   uint8_t *slot_id) {
-    XHCI_TRB *trb = ring_push(&state->command, parameter, 0, control);
-    UsbMmioWrite32(state->doorbells, 0, 0);
-    return wait_event(state, trb, 33, slot_id);
-}
-
-static uint32_t *input_control(XHCI_DEVICE *device) { return (uint32_t *)device->input_context; }
-static uint32_t *input_slot(XHCI_DEVICE *device) { return (uint32_t *)((uint8_t *)device->input_context + device->host->context_size); }
-static uint32_t *input_ep(XHCI_DEVICE *device, uint8_t dci) { return (uint32_t *)((uint8_t *)device->input_context + (uint32_t)(dci + 1) * device->host->context_size); }
-
-static void configure_endpoint_context(XHCI_DEVICE *device, uint8_t dci,
-                                       uint8_t endpoint_type, uint16_t packet,
-                                       XHCI_RING *ring) {
-    uint32_t *ep = input_ep(device, dci);
-    ep[1] = (3U << 1) | ((uint32_t)endpoint_type << 3) | ((uint32_t)packet << 16);
-    uint64_t dequeue = physical(ring->trbs) | 1;
-    ep[2] = (uint32_t)dequeue;
-    ep[3] = (uint32_t)(dequeue >> 32);
-    ep[4] = packet;
-}
-
-static int control_transfer(XHCI_DEVICE *device, uint8_t request_type,
-                            uint8_t request, uint16_t value, uint16_t index,
-                            void *buffer, uint16_t length) {
-    uint64_t setup = request_type | ((uint64_t)request << 8) |
-                     ((uint64_t)value << 16) | ((uint64_t)index << 32) |
-                     ((uint64_t)length << 48);
-    uint32_t direction_in = request_type & 0x80;
-    uint32_t setup_control = XHCI_TRB_TYPE(2) | XHCI_TRB_IDT |
-                             (length ? (direction_in ? 3U : 2U) : 0U) << 16;
-    ring_push(&device->ep0, setup, 8, setup_control);
-    if (length) ring_push(&device->ep0, physical(buffer), length,
-                          XHCI_TRB_TYPE(3) | (direction_in ? (1U << 16) : 0));
-    XHCI_TRB *status = ring_push(&device->ep0, 0, 0, XHCI_TRB_TYPE(4) |
-                                 XHCI_TRB_IOC | ((!length || !direction_in) ? (1U << 16) : 0));
-    UsbMmioWrite32(device->host->doorbells, (uint32_t)device->slot_id * 4, 1);
-    return wait_event(device->host, status, 32, 0);
-}
-
-static int bulk_transfer(void *context, uint8_t endpoint, void *buffer,
-                         uint32_t length) {
-    XHCI_DEVICE *device = (XHCI_DEVICE *)context;
-    uint8_t dci = (endpoint & 0x80) ? device->bulk_in_dci : device->bulk_out_dci;
-    XHCI_RING *ring = (endpoint & 0x80) ? &device->in_ring : &device->out_ring;
-    XHCI_TRB *trb = ring_push(ring, physical(buffer), length,
-                              XHCI_TRB_TYPE(1) | XHCI_TRB_IOC);
-    UsbMmioWrite32(device->host->doorbells, (uint32_t)device->slot_id * 4, dci);
-    return wait_event(device->host, trb, 32, 0);
-}
-
-static int configure_mass_storage(XHCI_DEVICE *device, uint8_t *config,
-                                  uint16_t total_length) {
-    uint8_t in = 0, out = 0, in_dci = 0, out_dci = 0;
-    uint16_t in_packet = 0, out_packet = 0;
-    int mass_interface = 0;
-    for (uint16_t offset = 0; offset + 2 <= total_length;) {
-        uint8_t length = config[offset], type = config[offset + 1];
-        if (length < 2 || offset + length > total_length) break;
-        if (type == USB_DESC_INTERFACE && length >= 9)
-            mass_interface = config[offset + 5] == USB_CLASS_MASS_STORAGE &&
-                             config[offset + 6] == 6 && config[offset + 7] == 0x50;
-        else if (mass_interface && type == USB_DESC_ENDPOINT && length >= 7 &&
-                 (config[offset + 3] & 3) == 2) {
-            uint8_t address = config[offset + 2], number = address & 15;
-            uint8_t dci = (uint8_t)(number * 2 + ((address & 0x80) ? 1 : 0));
-            uint16_t packet = (uint16_t)(config[offset + 4] | config[offset + 5] << 8);
-            if (address & 0x80) { in = address; in_dci = dci; in_packet = packet; }
-            else { out = address; out_dci = dci; out_packet = packet; }
-        }
-        offset += length;
+    ring_doorbell(c,slot,epid);xhci_trb event;c->last_transfer_code=0xffu;
+    usb_trace("USB: waiting for xHCI transfer completion\n");
+    if(!next_transfer_event(c,&event,final_trb,short_trb)){
+        usb_trace((op(c)[1]&(1u<<12))?"USB: xHCI halted while waiting for transfer\n":"USB: xHCI transfer completion timed out\n");
+        return-1;
     }
-    if (!in || !out) { SerialPutString("[xHCI] Bulk endpoints not found\r\n"); return 0; }
-    if (!ring_allocate(&device->in_ring) || !ring_allocate(&device->out_ring)) {
-        SerialPutString("[xHCI] Bulk ring allocation failed\r\n"); return 0;
-    }
-    device->bulk_in = in; device->bulk_out = out;
-    device->bulk_in_dci = in_dci; device->bulk_out_dci = out_dci;
-    device->bulk_in_packet = in_packet; device->bulk_out_packet = out_packet;
-    uint8_t highest = in_dci > out_dci ? in_dci : out_dci;
-    uint32_t *control = input_control(device), *slot = input_slot(device);
-    memset(device->input_context, 0, XHCI_PAGE_SIZE);
-    control[1] = 1U | (1U << in_dci) | (1U << out_dci);
-    slot[0] = ((uint32_t)highest << 27) | ((uint32_t)device->speed << 20);
-    slot[1] = (uint32_t)(device->port + 1) << 16;
-    configure_endpoint_context(device, out_dci, 2, out_packet, &device->out_ring);
-    configure_endpoint_context(device, in_dci, 6, in_packet, &device->in_ring);
-    if (!command(device->host, physical(device->input_context),
-                 XHCI_TRB_TYPE(12) | ((uint32_t)device->slot_id << 24), 0)) {
-        SerialPutString("[xHCI] Configure Endpoint failed\r\n"); return 0;
-    }
-    if (!control_transfer(device, 0, 9, config[5], 0, 0, 0)) {
-        SerialPutString("[xHCI] Set Configuration failed\r\n"); return 0;
-    }
-    device->configured = 1;
-    if (!UsbMscAttach(device, bulk_transfer, in, out)) {
-        SerialPutString("[xHCI] SCSI capacity probe failed\r\n"); return 0;
-    }
-    return 1;
-}
-
-static uint8_t hid_usage_to_scancode(uint8_t usage) {
-    static const uint8_t letters[] = {
-        0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
-        0x31,0x18,0x19,0x10,0x13,0x1f,0x14,0x16,0x2f,0x11,0x2d,0x15,0x2c
-    };
-    static const uint8_t digits[] = {0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b};
-    if (usage >= 0x04 && usage <= 0x1d) return letters[usage - 0x04];
-    if (usage >= 0x1e && usage <= 0x27) return digits[usage - 0x1e];
-    switch (usage) {
-        case 0x28: return 0x1c; case 0x29: return 0x01; case 0x2a: return 0x0e;
-        case 0x2b: return 0x0f; case 0x2c: return 0x39; case 0x2d: return 0x0c;
-        case 0x2e: return 0x0d; case 0x2f: return 0x1a; case 0x30: return 0x1b;
-        case 0x31: return 0x2b; case 0x33: return 0x27; case 0x34: return 0x28;
-        case 0x35: return 0x29; case 0x36: return 0x33; case 0x37: return 0x34;
-        case 0x38: return 0x35; case 0x39: return 0x3a;
-        case 0x4f: return 0x4d; case 0x50: return 0x4b;
-        case 0x51: return 0x50; case 0x52: return 0x48; case 0x4c: return 0x53;
-        default: return 0;
-    }
-}
-
-static int report_has_usage(const uint8_t *report, uint8_t usage) {
-    for (int i = 2; i < 8; ++i) if (report[i] == usage) return 1;
-    return 0;
-}
-
-static void keyboard_scancode(uint8_t scancode, int pressed, int extended) {
-    if (!scancode) return;
-    if (extended) InputInjectKeyboardByte(0xE0);
-    InputInjectKeyboardByte((uint8_t)(scancode | (pressed ? 0 : 0x80)));
-}
-
-static void process_keyboard_report(XHCI_DEVICE *device) {
-    uint8_t old_mod = device->hid_previous[0], new_mod = device->hid_report[0];
-    static const uint8_t mod_scan[8] = {0x1d,0x2a,0x38,0x5b,0x1d,0x36,0x38,0x5c};
-    if (!device->hid_seen_input && (new_mod || device->hid_report[2])) {
-        SerialPutString("[xHCI] Keyboard input received\r\n");
-        device->hid_seen_input = 1;
-    }
-    for (int i = 0; i < 8; ++i) {
-        uint8_t bit = (uint8_t)(1U << i);
-        if ((old_mod ^ new_mod) & bit)
-            keyboard_scancode(mod_scan[i], !!(new_mod & bit), i >= 4);
-    }
-    for (int i = 2; i < 8; ++i) {
-        uint8_t usage = device->hid_previous[i];
-        if (usage && !report_has_usage(device->hid_report, usage))
-            keyboard_scancode(hid_usage_to_scancode(usage), 0,
-                              usage >= 0x4c && usage <= 0x52);
-    }
-    for (int i = 2; i < 8; ++i) {
-        uint8_t usage = device->hid_report[i];
-        if (usage && !report_has_usage(device->hid_previous, usage))
-            keyboard_scancode(hid_usage_to_scancode(usage), 1,
-                              usage >= 0x4c && usage <= 0x52);
-    }
-    memcpy(device->hid_previous, device->hid_report, 8);
-}
-
-static void process_mouse_report(XHCI_DEVICE *device) {
-    uint8_t buttons = device->hid_report[0] & 7;
-    int8_t dx = (int8_t)device->hid_report[1];
-    int8_t dy = (int8_t)device->hid_report[2];
-    int16_t ps2_y_value = -(int16_t)dy;
-    if (ps2_y_value > 127) ps2_y_value = 127;
-    int8_t ps2_y = (int8_t)ps2_y_value;
-    if (!device->hid_seen_input && (buttons || dx || dy)) {
-        SerialPutString("[xHCI] Mouse input received\r\n");
-        device->hid_seen_input = 1;
-    }
-    /* USB boot mice use positive Y for down; PS/2 packets use positive Y for
-       up, and MouseHandleByte converts that into screen coordinates. */
-    uint8_t first = (uint8_t)(0x08 | buttons | (dx < 0 ? 0x10 : 0) |
-                              (ps2_y < 0 ? 0x20 : 0));
-    InputInjectMouseByte(first);
-    InputInjectMouseByte((uint8_t)dx);
-    InputInjectMouseByte((uint8_t)ps2_y);
-}
-
-static int configure_hid(XHCI_DEVICE *device, uint8_t *config,
-                         uint16_t total_length) {
-    int hid_interface = 0;
-    uint8_t protocol = 0, interface_number = 0, in = 0, in_dci = 0;
-    uint16_t packet = 0;
-    uint8_t interval = 10;
-    for (uint16_t offset = 0; offset + 2 <= total_length;) {
-        uint8_t length = config[offset], type = config[offset + 1];
-        if (length < 2 || offset + length > total_length) break;
-        if (type == USB_DESC_INTERFACE && length >= 9) {
-            hid_interface = config[offset + 5] == USB_CLASS_HID &&
-                            config[offset + 6] == 1 &&
-                            (config[offset + 7] == USB_HID_KEYBOARD ||
-                             config[offset + 7] == USB_HID_MOUSE);
-            if (hid_interface) {
-                interface_number = config[offset + 2];
-                protocol = config[offset + 7];
-            }
-        } else if (hid_interface && type == USB_DESC_ENDPOINT && length >= 7 &&
-                   (config[offset + 2] & 0x80) && (config[offset + 3] & 3) == 3) {
-            in = config[offset + 2];
-            in_dci = (uint8_t)((in & 15) * 2 + 1);
-            packet = (uint16_t)(config[offset + 4] | config[offset + 5] << 8);
-            interval = config[offset + 6];
-            break;
-        }
-        offset += length;
-    }
-    if (!in || !protocol || !ring_allocate(&device->hid_ring)) return 0;
-    device->hid_protocol = protocol; device->hid_interface = interface_number;
-    device->hid_in = in; device->hid_in_dci = in_dci;
-    device->hid_in_packet = packet > sizeof(device->hid_report) ? sizeof(device->hid_report) : packet;
-    memset(device->input_context, 0, XHCI_PAGE_SIZE);
-    uint32_t *control = input_control(device), *slot = input_slot(device);
-    control[1] = 1U | (1U << in_dci);
-    slot[0] = ((uint32_t)in_dci << 27) | ((uint32_t)device->speed << 20);
-    slot[1] = (uint32_t)(device->port + 1) << 16;
-    configure_endpoint_context(device, in_dci, 7, packet, &device->hid_ring);
-    input_ep(device, in_dci)[0] = (uint32_t)interval << 16;
-    if (!command(device->host, physical(device->input_context),
-                 XHCI_TRB_TYPE(12) | ((uint32_t)device->slot_id << 24), 0)) return 0;
-    if (!control_transfer(device, 0, 9, config[5], 0, 0, 0)) return 0;
-    /* Force the standard 8-byte keyboard / 3-byte mouse boot report. */
-    if (!control_transfer(device, 0x21, 0x0B, 0, interface_number, 0, 0)) return 0;
-    device->configured = 1;
-    SerialPutString(protocol == USB_HID_KEYBOARD ?
-                    "[xHCI] USB keyboard configured\r\n" :
-                    "[xHCI] USB mouse configured\r\n");
-    return 1;
-}
-
-static void submit_hid_transfer(XHCI_DEVICE *device) {
-    if (!device->configured || !device->hid_protocol || device->hid_pending) return;
-    memset(device->hid_report, 0, sizeof(device->hid_report));
-    device->hid_pending = ring_push(&device->hid_ring, physical(device->hid_report),
-                                    device->hid_in_packet,
-                                    XHCI_TRB_TYPE(1) | XHCI_TRB_IOC);
-    UsbMmioWrite32(device->host->doorbells, (uint32_t)device->slot_id * 4,
-                   device->hid_in_dci);
-}
-
-static int enumerate_port(XHCI_STATE *state, uint8_t port) {
-    uintptr_t port_reg = state->operational + XHCI_PORTSC + (uint32_t)port * XHCI_PORT_STRIDE;
-    uint32_t portsc = UsbMmioRead32(port_reg, 0);
-    if (!(portsc & XHCI_PORT_CCS) || state->device_count >= XHCI_MAX_DEVICES) return 0;
-    UsbMmioWrite32(port_reg, 0, (portsc & ~XHCI_PORT_CHANGES) | XHCI_PORT_RESET);
-    if (!wait_bits(port_reg, 0, XHCI_PORT_RESET, 0) || !wait_bits(port_reg, 0, XHCI_PORT_PED, 1)) {
-        SerialPutString("[xHCI] Port reset failed\r\n"); return 0;
-    }
-    portsc = UsbMmioRead32(port_reg, 0);
-    XHCI_DEVICE *device = &state->devices[state->device_count];
-    memset(device, 0, sizeof(*device)); device->host = state; device->port = port;
-    device->speed = (uint8_t)((portsc >> 10) & 15);
-    if (!ring_allocate(&device->ep0)) return 0;
-    device->input_context = dma_page(); device->output_context = dma_page();
-    if (!device->input_context || !device->output_context) return 0;
-    if (!command(state, 0, XHCI_TRB_TYPE(9), &device->slot_id) || !device->slot_id) {
-        SerialPutString("[xHCI] Enable Slot failed\r\n"); return 0;
-    }
-    SerialPutString("[xHCI] Slot enabled\r\n");
-    state->dcbaa[device->slot_id] = physical(device->output_context);
-    uint32_t *control = input_control(device), *slot = input_slot(device);
-    control[1] = 3; slot[0] = (1U << 27) | ((uint32_t)device->speed << 20);
-    slot[1] = (uint32_t)(port + 1) << 16;
-    uint16_t ep0_packet = device->speed >= 4 ? 512 : (device->speed == 3 ? 64 : 8);
-    configure_endpoint_context(device, 1, 4, ep0_packet, &device->ep0);
-    CpuMemoryBarrier();
-    if (!command(state, physical(device->input_context), XHCI_TRB_TYPE(11) |
-                 ((uint32_t)device->slot_id << 24), 0)) {
-        SerialPutString("[xHCI] Address Device failed\r\n"); return 0;
-    }
-    SerialPutString("[xHCI] Device addressed\r\n");
-    uint8_t descriptor[18]; memset(descriptor, 0, sizeof(descriptor));
-    if (!control_transfer(device, 0x80, 6, USB_DESC_DEVICE << 8, 0,
-                          descriptor, sizeof(descriptor))) { SerialPutString("[xHCI] Device descriptor failed\r\n"); return 0; }
-    uint8_t header[9];
-    if (!control_transfer(device, 0x80, 6, USB_DESC_CONFIGURATION << 8, 0,
-                          header, sizeof(header))) { SerialPutString("[xHCI] Configuration header failed\r\n"); return 0; }
-    uint16_t total = (uint16_t)(header[2] | header[3] << 8);
-    if (total < 9 || total > XHCI_PAGE_SIZE) { SerialPutString("[xHCI] Invalid configuration length\r\n"); return 0; }
-    uint8_t *config = (uint8_t *)dma_page(); if (!config) return 0;
-    if (!control_transfer(device, 0x80, 6, USB_DESC_CONFIGURATION << 8, 0,
-                          config, total)) { SerialPutString("[xHCI] Configuration descriptor failed\r\n"); return 0; }
-    state->device_count++;
-    if (configure_hid(device, config, total)) {
-        submit_hid_transfer(device);
-    } else if (configure_mass_storage(device, config, total))
-        SerialPutString("[xHCI] USB mass-storage device configured\r\n");
-    else SerialPutString("[xHCI] Unsupported USB device\r\n");
-    return 1;
-}
-
-static int initialize_rings(XHCI_STATE *state) {
-    state->dcbaa = (uint64_t *)dma_page(); state->events = (XHCI_TRB *)dma_page();
-    state->erst = (XHCI_ERST_ENTRY *)dma_page();
-    if (!state->dcbaa || !state->events || !state->erst || !ring_allocate(&state->command)) return 0;
-    state->event_cycle = 1; state->event_dequeue = 0;
-    state->erst[0].address = physical(state->events); state->erst[0].size = XHCI_RING_TRBS;
-    UsbMmioWrite32(state->operational, 0x18, (uint32_t)(physical(state->command.trbs) | 1));
-    UsbMmioWrite32(state->operational, 0x1C, physical_high(state->command.trbs));
-    UsbMmioWrite32(state->operational, 0x30, (uint32_t)physical(state->dcbaa));
-    UsbMmioWrite32(state->operational, 0x34, physical_high(state->dcbaa));
-    uintptr_t ir = state->runtime + 0x20;
-    UsbMmioWrite32(ir, 8, 1); UsbMmioWrite32(ir, 0x10, (uint32_t)physical(state->erst));
-    UsbMmioWrite32(ir, 0x14, physical_high(state->erst));
-    UsbMmioWrite32(ir, 0x18, (uint32_t)physical(state->events));
-    UsbMmioWrite32(ir, 0x1C, physical_high(state->events));
-    return 1;
-}
-
-int XhciInitialize(USB_CONTROLLER *controller) {
-    if (!controller->base) return 0;
-    uint8_t length = *(volatile uint8_t *)controller->base;
-    if (length < 0x20) return 0;
-    uint32_t hcs = UsbMmioRead32(controller->base, 4);
-    uint32_t hcc = UsbMmioRead32(controller->base, 0x10);
-    legacy_handoff(controller, hcc);
-    XHCI_STATE *state = (XHCI_STATE *)dma_page(); if (!state) return 0;
-    state->controller = controller; state->operational = controller->base + length;
-    state->runtime = controller->base + (UsbMmioRead32(controller->base, 0x18) & ~0x1FU);
-    state->doorbells = controller->base + (UsbMmioRead32(controller->base, 0x14) & ~3U);
-    state->context_size = (hcc & 4) ? 64 : 32;
-    state->max_slots = hcs & 0xFF; if (state->max_slots > 32) state->max_slots = 32;
-    controller->ports = (uint8_t)(hcs >> 24); controller->private_data = state;
-    UsbMmioWrite32(state->operational, 0, UsbMmioRead32(state->operational, 0) & ~XHCI_CMD_RUN);
-    if (!wait_bits(state->operational, 4, XHCI_STS_HALTED, 1)) return 0;
-    UsbMmioWrite32(state->operational, 0, XHCI_CMD_RESET);
-    if (!wait_bits(state->operational, 0, XHCI_CMD_RESET, 0) ||
-        !wait_bits(state->operational, 4, XHCI_STS_CNR, 0)) return 0;
-    if (!initialize_rings(state)) return 0;
-    UsbMmioWrite32(state->operational, 0x38, state->max_slots);
-    UsbMmioWrite32(state->operational, 0, XHCI_CMD_RUN);
-    if (!wait_bits(state->operational, 4, XHCI_STS_HALTED, 0)) return 0;
-    for (uint8_t port = 0; port < controller->ports; ++port) {
-        uint32_t status = UsbMmioRead32(state->operational, XHCI_PORTSC + port * XHCI_PORT_STRIDE);
-        if (status & XHCI_PORT_CCS) {
-            UsbLogPort(controller, port, 1);
-            if (enumerate_port(state, port) && port < 32)
-                state->enumerated_ports |= 1U << port;
-        }
-    }
-    SerialPutString("[xHCI] Command/event rings active\r\n");
-    return 1;
-}
-
-void XhciPoll(USB_CONTROLLER *controller) {
-    XHCI_STATE *state = (XHCI_STATE *)controller->private_data;
-    if (!state) return;
-    for (;;) {
-        XHCI_TRB *event = &state->events[state->event_dequeue];
-        if ((event->control & 1) != state->event_cycle) break;
-        uint8_t type = (uint8_t)((event->control >> 10) & 0x3f);
-        uint8_t completion = (uint8_t)(event->status >> 24);
-        uint64_t completed = event->parameter & ~0xFULL;
-        if (type == 32 && (completion == XHCI_COMPLETION_SUCCESS || completion == 13)) {
-            for (uint8_t i = 0; i < state->device_count; ++i) {
-                XHCI_DEVICE *device = &state->devices[i];
-                if (device->hid_pending &&
-                    (physical(device->hid_pending) & ~0xFULL) == completed) {
-                    device->hid_pending = 0;
-                    if (device->hid_protocol == USB_HID_KEYBOARD) process_keyboard_report(device);
-                    else if (device->hid_protocol == USB_HID_MOUSE) process_mouse_report(device);
-                    submit_hid_transfer(device);
-                    break;
-                }
-            }
-        }
-        if (++state->event_dequeue == XHCI_RING_TRBS) {
-            state->event_dequeue = 0;
-            state->event_cycle ^= 1;
-        }
-        uintptr_t interrupter = state->runtime + 0x20;
-        uint64_t dequeue = physical(&state->events[state->event_dequeue]) | (1ULL << 3);
-        UsbMmioWrite32(interrupter, 0x18, (uint32_t)dequeue);
-        UsbMmioWrite32(interrupter, 0x1C, (uint32_t)(dequeue >> 32));
-    }
-    for (uint8_t port = 0; port < controller->ports; ++port) {
-        uint32_t offset = XHCI_PORTSC + (uint32_t)port * XHCI_PORT_STRIDE;
-        uint32_t status = UsbMmioRead32(state->operational, offset);
-        if (status & XHCI_PORT_CHANGES) {
-            /* PORTSC has write-one-to-clear and write-one-to-disable fields;
-               write only the asserted change bits here. */
-            UsbMmioWrite32(state->operational, offset, status & XHCI_PORT_CHANGES);
-            if (status & (1U << 17)) UsbLogPort(controller, port, status & XHCI_PORT_CCS);
-            if (!(status & XHCI_PORT_CCS)) {
-                if (port < 32) state->enumerated_ports &= ~(1U << port);
-            } else if (port < 32 && !(state->enumerated_ports & (1U << port))) {
-                if (enumerate_port(state, port)) state->enumerated_ports |= 1U << port;
-            }
-        }
-    }
+    uint8_t etype=(uint8_t)((event.d[3]>>10)&0x3f),code=(uint8_t)(event.d[2]>>24);
+    c->last_transfer_code=code;if(etype!=32||(code!=1&&code!=13)){usb_trace("USB: xHCI transfer event reported an error\n");return-1;}
+    usb_trace(code==13?"USB: xHCI control transfer completed on short data packet\n":"USB: xHCI control transfer completed\n");uint32_t residual=event.d[2]&0xffffffu;
+    uint32_t transferred=length>=residual?length-residual:0;
+    if(bounced&&data_in){uint8_t*destination=data;for(uint32_t i=0;i<transferred;i++)destination[i]=control_dma[i];}
+    if(actual)*actual=transferred;(void)low;return 0;
 }

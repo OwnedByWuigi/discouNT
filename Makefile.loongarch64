@@ -45,7 +45,9 @@ C_SRCS := kernel/arch/loongarch64/boot.c \
 	drivers/mouse/mouse.c \
 	drivers/net/net.c \
 	drivers/usb/usb.c \
-	drivers/usb/usb_msc.c \
+	drivers/usb/device.c \
+	drivers/usb/hid.c \
+	drivers/usb/msc.c \
 	drivers/usb/uhci.c \
 	drivers/usb/ohci.c \
 	drivers/usb/ehci.c \
@@ -236,7 +238,7 @@ $(BUILD_DIR)/drivers/net.sys: drivers/net/net.c drivers/module_entry.c
 $(BUILD_DIR)/drivers/fb.sys: drivers/fb/fb.c drivers/fb/ttf.c drivers/module_entry.c
 	CPPFLAGS='$(CPPFLAGS)' USER_CFLAGS='$(USER_CFLAGS)' $(IMAGE_BUILDER) $@ DriverEntry $^
 
-USB_SOURCES := drivers/usb/usb.c drivers/usb/usb_msc.c drivers/usb/uhci.c drivers/usb/ohci.c drivers/usb/ehci.c drivers/usb/xhci.c
+USB_SOURCES := drivers/usb/usb.c drivers/usb/device.c drivers/usb/hid.c drivers/usb/msc.c drivers/usb/uhci.c drivers/usb/ohci.c drivers/usb/ehci.c drivers/usb/xhci.c
 $(BUILD_DIR)/drivers/usb.sys: $(USB_SOURCES)
 	CPPFLAGS='$(CPPFLAGS)' USER_CFLAGS='$(USER_CFLAGS)' $(IMAGE_BUILDER) $@ DriverEntry $^
 
