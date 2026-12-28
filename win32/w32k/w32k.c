@@ -392,18 +392,7 @@ static void draw_sys_icon(WINDOW *win, int x, int y) {
 }
 
 static void draw_caption_background(int x, int y, int width, int height, int active) {
-    if (!FbIsFramebuffer()) {
-        FbFillRect(x, y, width, height, active ? ACTIVE_CAPTION : INACTIVE_CAPTION);
-        return;
-    }
-    for (int i = 0; i < width; i++) {
-        int r0 = active ? 63 : 128, g0 = active ? 91 : 128, b0 = active ? 183 : 128;
-        int r1 = active ? 10 : 192, g1 = active ? 27 : 192, b1 = active ? 132 : 192;
-        int r = r0 + (r1 - r0) * i / (width > 1 ? width - 1 : 1);
-        int g = g0 + (g1 - g0) * i / (width > 1 ? width - 1 : 1);
-        int b = b0 + (b1 - b0) * i / (width > 1 ? width - 1 : 1);
-        FbFillRectRGB(x + i, y, 1, height, ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
-    }
+    FbFillRect(x, y, width, height, active ? ACTIVE_CAPTION : INACTIVE_CAPTION);
 }
 
 static void draw_window_frame(WINDOW *win) {

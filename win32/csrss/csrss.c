@@ -911,7 +911,6 @@ static void csrss_dos_wndproc(HANDLE hwnd, uint32_t msg,
                          COLOR_WHITE, COLOR_BLACK);
     } else if (msg == WM_CLOSE) {
         VdmRequestStop();
-        Win32kDestroyWindow(hwnd);
     }
 }
 

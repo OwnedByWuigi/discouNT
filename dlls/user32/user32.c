@@ -1354,7 +1354,19 @@ static int u32_menu_bar_item_width(LPCWSTR text) {
 
 static int u32_popup_item_height(const U32_MENU_ITEM *item) {
     if (!item) return 0;
-    return (item->flags & MF_SEPARATOR) ? 8 : 18;
+    return (item->flags & MF_SEPARATOR) ? 8 : 20;
+}
+
+static void u32_menu_fill_color(HDC hdc, const RECT *rect, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    if (!brush) return;
+    FillRect(hdc, rect, brush);
+    DeleteObject(brush);
+}
+
+static void u32_menu_fill_line(HDC hdc, int x, int y, int width, int height, COLORREF color) {
+    RECT rect = {x, y, x + width, y + height};
+    u32_menu_fill_color(hdc, &rect, color);
 }
 
 static void u32_destroy_subtree(HWND hwnd) {
@@ -1464,7 +1476,7 @@ static int u32_menu_bar_hit_test(U32_WINDOW *win, int x, int y) {
 
 static int u32_popup_item_at(U32_MENU *menu, int y) {
     int i;
-    int top = 2;
+    int top = 4;
     if (!menu) return -1;
     for (i = 0; i < menu->count; i++) {
         int h = u32_popup_item_height(&menu->items[i]);
@@ -1482,7 +1494,7 @@ static HWND u32_create_menu_popup(HWND parent, HWND owner_hwnd, HMENU hMenu,
     U32_WINDOW *win;
     int i;
     int width = 64;
-    int height = 4;
+    int height = 8;
     RECT parent_abs;
     int origin_y;
     if (!pwin || !owner || !menu) return NULL;
@@ -1494,6 +1506,16 @@ static HWND u32_create_menu_popup(HWND parent, HWND owner_hwnd, HMENU hMenu,
         WCHAR text[64];
         int len = u32_menu_text_copy(menu->items[i].text, text, 64, 1);
         int item_width = (len * 8) + 24 + (menu->items[i].submenu ? 12 : 0);
+        if (menu->items[i].bitmap == HBMMENU_CALLBACK) {
+            MEASUREITEMSTRUCT measure;
+            memset(&measure, 0, sizeof(measure));
+            measure.CtlType = ODT_MENU;
+            measure.itemID = i;
+            measure.itemHeight = u32_popup_item_height(&menu->items[i]);
+            measure.itemData = menu->items[i].item_data;
+            SendMessageW(owner_hwnd, WM_MEASUREITEM, 0, (LPARAM)&measure);
+            item_width += measure.itemWidth > 0 ? measure.itemWidth : 22;
+        }
         if (item_width > width) width = item_width;
         height += u32_popup_item_height(&menu->items[i]);
     }
@@ -1569,7 +1591,7 @@ static HWND u32_create_menu_popup(HWND parent, HWND owner_hwnd, HMENU hMenu,
 static HWND u32_open_submenu(HWND owner_hwnd, HWND parent_popup_hwnd, int item_index) {
     U32_WINDOW *popup_win = u32_lookup_window(parent_popup_hwnd);
     U32_MENU *menu;
-    int yoff = 2;
+    int yoff = 4;
     int i;
     if (!popup_win || popup_win->ctrl_type != U32_CTRL_MENUPOPUP) return NULL;
     menu = u32_lookup_menu(popup_win->menu);
@@ -1619,23 +1641,26 @@ static void u32_draw_menu_bar(HDC hdc, U32_WINDOW *win, const RECT *rc) {
     bar_rc.right = rc->right;
     bar_rc.bottom = U32_MENU_HEIGHT;
     FillRect(hdc, &bar_rc, (HBRUSH)GetStockObject(0));
-    MoveToEx(hdc, 0, U32_MENU_HEIGHT - 1, 0);
-    LineTo(hdc, rc->right, U32_MENU_HEIGHT - 1);
+    u32_menu_fill_line(hdc, 0, U32_MENU_HEIGHT - 1, rc->right, 1, GetSysColor(COLOR_BTNSHADOW));
+    u32_menu_fill_line(hdc, 0, U32_MENU_HEIGHT - 2, rc->right, 1, GetSysColor(COLOR_BTNHIGHLIGHT));
+    SetBkMode(hdc, TRANSPARENT);
 
     for (i = 0; i < menu->count; i++) {
         WCHAR text[64];
         int width = u32_menu_bar_item_width(menu->items[i].text);
         RECT item_rc;
+        COLORREF old_text;
         u32_menu_text_copy(menu->items[i].text, text, 64, 1);
         item_rc.left = x - 2;
         item_rc.top = 1;
         item_rc.right = x + width - 2;
         item_rc.bottom = U32_MENU_HEIGHT - 2;
         if (win->active_menu_index == i) {
-            FillRect(hdc, &item_rc, (HBRUSH)GetStockObject(0));
-            Rectangle(hdc, item_rc.left, item_rc.top, item_rc.right, item_rc.bottom);
-        }
+            u32_menu_fill_color(hdc, &item_rc, GetSysColor(COLOR_HIGHLIGHT));
+            old_text = SetTextColor(hdc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+        } else old_text = SetTextColor(hdc, GetSysColor(COLOR_MENUTEXT));
         TextOutW(hdc, x, U32_MENU_TEXT_Y, text, -1);
+        SetTextColor(hdc, old_text);
         x += width;
     }
 }
@@ -1643,35 +1668,67 @@ static void u32_draw_menu_bar(HDC hdc, U32_WINDOW *win, const RECT *rc) {
 static void u32_draw_menu_popup(HDC hdc, U32_WINDOW *win, const RECT *rc) {
     U32_MENU *menu;
     int i;
-    int top = 2;
+    int top = 4;
+    int old_bk_mode;
     if (!hdc || !win || !rc || !win->menu) return;
     menu = u32_lookup_menu(win->menu);
     if (!menu) return;
     FillRect(hdc, rc, (HBRUSH)GetStockObject(0));
-    Rectangle(hdc, 0, 0, rc->right, rc->bottom);
+    u32_menu_fill_line(hdc, 0, 0, rc->right, 1, GetSysColor(COLOR_BTNHIGHLIGHT));
+    u32_menu_fill_line(hdc, 0, 0, 1, rc->bottom, GetSysColor(COLOR_BTNHIGHLIGHT));
+    u32_menu_fill_line(hdc, 1, 1, rc->right - 2, 1, RGB(223, 223, 223));
+    u32_menu_fill_line(hdc, 1, 1, 1, rc->bottom - 2, RGB(223, 223, 223));
+    u32_menu_fill_line(hdc, 1, rc->bottom - 2, rc->right - 1, 1, GetSysColor(COLOR_BTNSHADOW));
+    u32_menu_fill_line(hdc, rc->right - 2, 1, 1, rc->bottom - 2, GetSysColor(COLOR_BTNSHADOW));
+    u32_menu_fill_line(hdc, 0, rc->bottom - 1, rc->right, 1, RGB(0, 0, 0));
+    u32_menu_fill_line(hdc, rc->right - 1, 0, 1, rc->bottom, RGB(0, 0, 0));
+    old_bk_mode = SetBkMode(hdc, TRANSPARENT);
     for (i = 0; i < menu->count; i++) {
         const U32_MENU_ITEM *item = &menu->items[i];
         int h = u32_popup_item_height(item);
         if (item->flags & MF_SEPARATOR) {
-            MoveToEx(hdc, 4, top + 3, 0);
-            LineTo(hdc, rc->right - 4, top + 3);
+            u32_menu_fill_line(hdc, 8, top + 3, rc->right - 16, 1, GetSysColor(COLOR_BTNSHADOW));
+            u32_menu_fill_line(hdc, 8, top + 4, rc->right - 16, 1, GetSysColor(COLOR_BTNHIGHLIGHT));
         } else {
             WCHAR text[64];
             RECT item_rc;
+            COLORREF old_text;
+            int text_x = 8;
             u32_menu_text_copy(item->text, text, 64, 1);
-            item_rc.left = 2;
+            item_rc.left = 4;
             item_rc.top = top;
-            item_rc.right = rc->right - 2;
+            item_rc.right = rc->right - 4;
             item_rc.bottom = top + h;
-            if (win->hot_index == i || win->active_menu_index == i) {
-                FillRect(hdc, &item_rc, (HBRUSH)GetStockObject(0));
-                Rectangle(hdc, item_rc.left, item_rc.top, item_rc.right, item_rc.bottom);
+            if (win->hot_index == i || win->active_menu_index == i)
+                u32_menu_fill_color(hdc, &item_rc, GetSysColor(COLOR_HIGHLIGHT));
+            if (item->bitmap == HBMMENU_CALLBACK) {
+                DRAWITEMSTRUCT draw;
+                text_x += 22;
+                memset(&draw, 0, sizeof(draw));
+                draw.CtlType = ODT_MENU;
+                draw.itemID = i;
+                draw.itemAction = 1;
+                draw.itemState = (win->hot_index == i || win->active_menu_index == i) ? ODS_SELECTED : 0;
+                draw.hwndItem = (HWND)win->menu;
+                draw.hDC = hdc;
+                draw.rcItem = item_rc;
+                draw.itemData = item->item_data;
+                SendMessageW(win->menu_owner, WM_DRAWITEM, 0, (LPARAM)&draw);
             }
-            TextOutW(hdc, 6, top + 4, text, -1);
-            if (item->submenu) TextOutW(hdc, rc->right - 12, top + 4, L">", 1);
+            if (win->hot_index == i || win->active_menu_index == i) {
+                old_text = SetTextColor(hdc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+            } else if (item->flags & (MF_GRAYED | MF_DISABLED)) {
+                old_text = SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+            } else {
+                old_text = SetTextColor(hdc, GetSysColor(COLOR_MENUTEXT));
+            }
+            TextOutW(hdc, text_x, top + 6, text, -1);
+            if (item->submenu) TextOutW(hdc, rc->right - 14, top + 6, L">", 1);
+            SetTextColor(hdc, old_text);
         }
         top += h;
     }
+    SetBkMode(hdc, old_bk_mode);
 }
 
 static int u32_ico_decode_bitmap(DISCOUNT_ICON *icon, const uint8_t *data, uint32_t size) {
@@ -3077,6 +3134,14 @@ void PostQuitMessage(int nExitCode) {
 static HWND u32_messagebox_window;
 static LPCWSTR u32_messagebox_text;
 static BOOL u32_messagebox_done;
+static UINT u32_messagebox_type;
+static int u32_messagebox_result;
+static struct {
+    int id;
+    LPCWSTR text;
+    RECT rect;
+} u32_messagebox_buttons[3];
+static int u32_messagebox_button_count;
 
 static void u32_messagebox_copy_wide(WCHAR *destination, size_t capacity, LPCWSTR source)
 {
@@ -3101,30 +3166,166 @@ static void u32_messagebox_copy_wide(WCHAR *destination, size_t capacity, LPCWST
     destination[i] = 0;
 }
 
+static void u32_messagebox_add_button(int id, LPCWSTR text) {
+    if (u32_messagebox_button_count >= ARRAY_SIZE(u32_messagebox_buttons)) return;
+    u32_messagebox_buttons[u32_messagebox_button_count].id = id;
+    u32_messagebox_buttons[u32_messagebox_button_count].text = text;
+    u32_messagebox_button_count++;
+}
+
+static void u32_messagebox_layout_buttons(const RECT *client) {
+    const int width = 84;
+    const int height = 24;
+    const int gap = 8;
+    int total = u32_messagebox_button_count * width +
+                (u32_messagebox_button_count - 1) * gap;
+    int x = (client->right - total) / 2;
+    int y = client->bottom - height - 10;
+
+    for (int i = 0; i < u32_messagebox_button_count; i++) {
+        u32_messagebox_buttons[i].rect.left = x;
+        u32_messagebox_buttons[i].rect.top = y;
+        u32_messagebox_buttons[i].rect.right = x + width;
+        u32_messagebox_buttons[i].rect.bottom = y + height;
+        x += width + gap;
+    }
+}
+
+static void u32_messagebox_fill_circle(HDC hdc, int cx, int cy, int radius, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    if (!brush) return;
+    for (int y = -radius; y <= radius; y++) {
+        int x = radius;
+        while (x * x + y * y > radius * radius) x--;
+        RECT row = {cx - x, cy + y, cx + x + 1, cy + y + 1};
+        FillRect(hdc, &row, brush);
+    }
+    DeleteObject(brush);
+}
+
+static void u32_messagebox_draw_icon(HDC hdc) {
+    UINT icon = u32_messagebox_type & MB_ICONMASK;
+    COLORREF color;
+    COLORREF text_color;
+    WCHAR symbol;
+
+    if (icon == MB_ICONSTOP) {
+        color = RGB(192, 0, 0);
+        text_color = RGB(255, 255, 255);
+        symbol = L'X';
+    } else if (icon == MB_ICONQUESTION) {
+        color = RGB(0, 0, 128);
+        text_color = RGB(255, 255, 255);
+        symbol = L'?';
+    } else if (icon == MB_ICONWARNING) {
+        color = RGB(255, 192, 0);
+        text_color = RGB(0, 0, 0);
+        symbol = L'!';
+    } else if (icon == MB_ICONINFORMATION) {
+        color = RGB(0, 0, 128);
+        text_color = RGB(255, 255, 255);
+        symbol = L'i';
+    } else {
+        return;
+    }
+
+    u32_messagebox_fill_circle(hdc, 34, 39, 17, RGB(64, 64, 64));
+    u32_messagebox_fill_circle(hdc, 34, 38, 15, color);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_color);
+    TextOutW(hdc, 30, 33, &symbol, 1);
+}
+
+static int u32_messagebox_cancel_result(void) {
+    for (int i = 0; i < u32_messagebox_button_count; i++)
+        if (u32_messagebox_buttons[i].id == IDCANCEL) return IDCANCEL;
+    if ((u32_messagebox_type & 0x0f) == MB_YESNO) return IDNO;
+    return u32_messagebox_button_count ? u32_messagebox_buttons[0].id : IDOK;
+}
+
 static LRESULT WINAPI u32_messagebox_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
-        int y = 12;
         const WCHAR *line = u32_messagebox_text ? u32_messagebox_text : L"";
+        int text_x = (u32_messagebox_type & MB_ICONMASK) ? 62 : 20;
+        int y = 20;
 
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, (HBRUSH)GetStockObject(0));
-        while (*line && y < rc.bottom - 12) {
-            const WCHAR *end = line;
+        u32_messagebox_draw_icon(hdc);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        while (*line && y < rc.bottom - 44) {
+            int limit = (rc.right - text_x - 20) / 8;
             int length = 0;
-            while (end[length] && end[length] != L'\r' && end[length] != L'\n') length++;
-            TextOutW(hdc, 12, y, line, length);
+            int last_space = -1;
+            if (limit < 1) break;
+            while (line[length] && line[length] != L'\r' && line[length] != L'\n' &&
+                   length < limit) {
+                if (line[length] == L' ') last_space = length;
+                length++;
+            }
+            if (line[length] && line[length] != L'\r' && line[length] != L'\n' &&
+                last_space > 0) length = last_space;
+            TextOutW(hdc, text_x, y, line, length);
             y += 16;
             line += length;
+            while (*line == L' ') line++;
             while (*line == L'\r' || *line == L'\n') line++;
+        }
+        u32_messagebox_layout_buttons(&rc);
+        for (int i = 0; i < u32_messagebox_button_count; i++) {
+            RECT button = u32_messagebox_buttons[i].rect;
+            int len = u32_wstrlen(u32_messagebox_buttons[i].text);
+            u32_menu_fill_color(hdc, &button, GetSysColor(COLOR_BTNFACE));
+            u32_menu_fill_line(hdc, button.left, button.top, button.right - button.left, 1,
+                               GetSysColor(COLOR_BTNHIGHLIGHT));
+            u32_menu_fill_line(hdc, button.left, button.top, 1, button.bottom - button.top,
+                               GetSysColor(COLOR_BTNHIGHLIGHT));
+            u32_menu_fill_line(hdc, button.left + 1, button.bottom - 2,
+                               button.right - button.left - 1, 1, GetSysColor(COLOR_BTNSHADOW));
+            u32_menu_fill_line(hdc, button.right - 2, button.top + 1,
+                               1, button.bottom - button.top - 1, GetSysColor(COLOR_BTNSHADOW));
+            u32_menu_fill_line(hdc, button.left, button.bottom - 1,
+                               button.right - button.left, 1, RGB(0, 0, 0));
+            u32_menu_fill_line(hdc, button.right - 1, button.top,
+                               1, button.bottom - button.top, RGB(0, 0, 0));
+            SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+            TextOutW(hdc, button.left + (button.right - button.left - len * 8) / 2,
+                     button.top + 8, u32_messagebox_buttons[i].text, len);
         }
         EndPaint(hwnd, &ps);
         return 0;
     }
-    if (msg == WM_LBUTTONUP || (msg == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE))) {
+    if (msg == WM_LBUTTONUP) {
+        RECT rc;
+        int x = (short)(lParam & 0xffff);
+        int y = (short)((lParam >> 16) & 0xffff);
+        GetClientRect(hwnd, &rc);
+        u32_messagebox_layout_buttons(&rc);
+        for (int i = 0; i < u32_messagebox_button_count; i++) {
+            RECT button = u32_messagebox_buttons[i].rect;
+            if (x >= button.left && x < button.right && y >= button.top && y < button.bottom) {
+                u32_messagebox_result = u32_messagebox_buttons[i].id;
+                u32_messagebox_done = TRUE;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        u32_messagebox_result = wParam == VK_ESCAPE ? u32_messagebox_cancel_result() :
+                                (u32_messagebox_button_count ? u32_messagebox_buttons[0].id : IDOK);
+        u32_messagebox_done = TRUE;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        u32_messagebox_result = u32_messagebox_cancel_result();
         u32_messagebox_done = TRUE;
         DestroyWindow(hwnd);
         return 0;
@@ -3141,8 +3342,10 @@ int MessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
     WNDCLASSW wc;
     MSG msg;
     HWND hwnd;
+    RECT owner_rect;
+    int width = 460, height = 190;
+    int x, y;
 
-    (void)uType;
     /* DxDiag is built with the Win32 two-byte WCHAR ABI while this legacy
        USER32 DLL uses the kernel's native four-byte WCHAR ABI.  Convert the
        message inputs at this boundary instead of changing USER32's ABI for
@@ -3158,10 +3361,37 @@ int MessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
     }
 
     u32_messagebox_text = text_buffer;
+    u32_messagebox_type = uType;
     u32_messagebox_done = FALSE;
+    u32_messagebox_button_count = 0;
+    switch (uType & 0x0f) {
+    case MB_OKCANCEL:
+        u32_messagebox_add_button(IDOK, L"OK");
+        u32_messagebox_add_button(IDCANCEL, L"Cancel");
+        break;
+    case MB_YESNO:
+        u32_messagebox_add_button(IDYES, L"Yes");
+        u32_messagebox_add_button(IDNO, L"No");
+        break;
+    case MB_YESNOCANCEL:
+        u32_messagebox_add_button(IDYES, L"Yes");
+        u32_messagebox_add_button(IDNO, L"No");
+        u32_messagebox_add_button(IDCANCEL, L"Cancel");
+        break;
+    default:
+        u32_messagebox_add_button(IDOK, L"OK");
+        break;
+    }
+    u32_messagebox_result = u32_messagebox_buttons[0].id;
+    x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
+    y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
+    if (hWnd && GetWindowRect(hWnd, &owner_rect)) {
+        x = owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2;
+        y = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2;
+    }
     hwnd = CreateWindowExW(0, class_name, caption_buffer[0] ? caption_buffer : L"Message",
-                           WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 560, 360,
+                           WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                           x, y, width, height,
                            hWnd, 0, NULL, NULL);
     if (!hwnd) return IDOK;
     u32_messagebox_window = hwnd;
@@ -3175,12 +3405,20 @@ int MessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
     }
     u32_messagebox_window = NULL;
     u32_messagebox_text = NULL;
-    return IDOK;
+    return u32_messagebox_result;
 }
 
 int MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType) {
-    (void)hWnd; (void)lpText; (void)lpCaption; (void)uType;
-    return IDOK;
+    static WCHAR text[2048];
+    static WCHAR caption[256];
+    UINT i;
+    for (i = 0; lpText && lpText[i] && i < ARRAY_SIZE(text) - 1; i++)
+        text[i] = (unsigned char)lpText[i];
+    text[i] = 0;
+    for (i = 0; lpCaption && lpCaption[i] && i < ARRAY_SIZE(caption) - 1; i++)
+        caption[i] = (unsigned char)lpCaption[i];
+    caption[i] = 0;
+    return MessageBoxW(hWnd, text, caption, uType);
 }
 
 HWND CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
@@ -4569,7 +4807,33 @@ DWORD GetMessagePos(void) { return 0; }
 BOOL RedrawWindow(HWND hwnd, const RECT *update, HANDLE region, UINT flags) {
     (void)update; (void)region; (void)flags; return UpdateWindow(hwnd);
 }
-DWORD GetSysColor(int nIndex) { (void)nIndex; return RGB(192,192,192); }
+DWORD GetSysColor(int nIndex) {
+    switch (nIndex) {
+    case COLOR_BACKGROUND: return RGB(0, 128, 128);
+    case 2: return RGB(0, 0, 128);
+    case 3: return RGB(128, 128, 128);
+    case COLOR_MENU:
+    case COLOR_BTNFACE: return RGB(192, 192, 192);
+    case COLOR_WINDOW: return RGB(255, 255, 255);
+    case COLOR_MENUTEXT:
+    case COLOR_WINDOWTEXT:
+    case 6:
+    case 9:
+    case 10:
+    case 18: return RGB(0, 0, 0);
+    case COLOR_HIGHLIGHT: return RGB(0, 0, 128);
+    case COLOR_HIGHLIGHTTEXT: return RGB(255, 255, 255);
+    case COLOR_GRAYTEXT:
+    case 11:
+    case COLOR_BTNSHADOW: return RGB(128, 128, 128);
+    case COLOR_BTNHIGHLIGHT: return RGB(255, 255, 255);
+    case 21: return RGB(64, 64, 64);
+    case 22: return RGB(223, 223, 223);
+    case 23: return RGB(0, 0, 0);
+    case 24: return RGB(255, 255, 225);
+    default: return RGB(192, 192, 192);
+    }
+}
 BOOL OpenIcon(HWND hWnd) { return ShowWindow(hWnd, SW_RESTORE); }
 BOOL SetForegroundWindow(HWND hWnd) { BringWindowToTop(hWnd); return TRUE; }
 int wsprintfW(LPWSTR lpOut, LPCWSTR lpFmt, ...) { int r; va_list ap; va_start(ap, lpFmt); r = u32_vsnprintfw(lpOut, 1024, lpFmt, ap); va_end(ap); return r; }
