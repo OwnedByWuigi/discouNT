@@ -447,6 +447,13 @@ static int vdm_key_pop(VDM_KEY *key, int wait)
     return 1;
 }
 
+static int vdm_key_peek(VDM_KEY *key)
+{
+    if (vdm.key_read == vdm.key_write) return 0;
+    *key = vdm.keys[vdm.key_read % VDM_KEY_COUNT];
+    return 1;
+}
+
 static int vdm_guest_string(uint32_t segment, uint32_t offset,
                             char *out, uint32_t capacity,
                             char terminator)
@@ -795,12 +802,11 @@ static void vdm_int16(VDM_EXCEPTION_FRAME *frame)
     VDM_KEY key;
 
     if (ah == 0x01 || ah == 0x11) {
-        if (vdm_key_pop(&key, 0)) {
+        if (vdm_key_peek(&key)) {
             frame->eax = (frame->eax & 0xFFFF0000u) |
                          ((uint32_t)key.scancode << 8) |
                          (uint8_t)key.ascii;
             frame->eflags &= ~EFLAGS_ZF;
-            vdm.key_read--;
         } else {
             frame->eflags |= EFLAGS_ZF;
         }
