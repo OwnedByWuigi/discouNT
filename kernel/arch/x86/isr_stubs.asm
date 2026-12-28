@@ -7,20 +7,79 @@ global isr_stub_8, isr_stub_9, isr_stub_10, isr_stub_11
 global isr_stub_12, isr_stub_13, isr_stub_14
 
 extern exception_handler_c
+extern exception_handler_gp
+extern vdm_exception_handler
+extern vdm_resume_esp
+global vdm_enter_vm86
+global vdm_vm86_resume
 
 ; Common exception handler
 exception_handler:
+    test dword [esp+16], 0x20000
+    jnz .vm86_exception
+    cmp dword [esp], 8
+    jne .kernel_exception
+    test dword [esp+12], 0x20000
+    jnz .vm86_double_fault
+.kernel_exception:
     pusha
-    ; pusha leaves the stub frame at ESP+32:
-    ; error code, vector, EIP, CS, EFLAGS.
-    push dword [esp+40]  ; EIP
-    push dword [esp+32]  ; Error code
-    push dword [esp+36]  ; Exception number
+    lea esi, [esp+32]
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push esi             ; Raw exception frame for diagnostics
+    push dword [esi+16]  ; EFLAGS
+    push dword [esi+12]  ; CS
+    push dword [esi+8]   ; EIP
+    push dword [esi+4]   ; Error code
+    push dword [esi]     ; Exception number
     call exception_handler_c
-    add esp, 12
+    add esp, 24
+    test eax, eax
+    jnz .vdm_exit
     popa
-    add esp, 8           ; Remove vector and error code
+    add esp, 8
     iret
+
+.vdm_exit:
+    mov ax, 0x10
+    mov ss, ax
+    mov esp, [vdm_resume_esp]
+    jmp vdm_vm86_resume
+
+.vm86_exception:
+    mov esi, esp
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push dword [esi+12]  ; CS
+    push dword [esi+8]   ; EIP
+    push dword [esi+4]   ; Error code
+    push dword [esi]     ; Exception number
+    call vdm_exception_handler
+    add esp, 16
+    mov esp, [vdm_resume_esp]
+    jmp vdm_vm86_resume
+
+.vm86_double_fault:
+    mov esi, esp
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push dword 0
+    push dword [esi+8]
+    push dword [esi+4]
+    push dword [esi]
+    call vdm_exception_handler
+    add esp, 16
+    mov esp, [vdm_resume_esp]
+    jmp vdm_vm86_resume
 
 ; Stubs for exceptions with error code
 %macro STUB_ERR 1
@@ -50,5 +109,63 @@ STUB_NOERR 9
 STUB_ERR   10
 STUB_ERR   11
 STUB_ERR   12
-STUB_ERR   13
 STUB_ERR   14
+
+; #GP can arrive from VM86 with an extended CPU frame containing the guest
+; segment registers. The C handler either resumes that frame or exits the VDM.
+isr_stub_13:
+    pushad
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push esp
+    call exception_handler_gp
+    add esp, 4
+    test eax, eax
+    jnz .vdm_exit
+    popad
+    add esp, 4
+    iretd
+.vdm_exit:
+    mov ax, 0x10
+    mov ss, ax
+    mov esp, [vdm_resume_esp]
+    jmp vdm_vm86_resume
+
+; Enter a VM86 frame supplied by C. The saved kernel stack is restored when
+; the VDM trap handler requests process termination.
+vdm_enter_vm86:
+    pushfd
+    push ebp
+    push ebx
+    push esi
+    push edi
+    mov [vdm_resume_esp], esp
+    mov esi, [esp + 24]
+    push dword [esi + 32]
+    push dword [esi + 28]
+    push dword [esi + 24]
+    push dword [esi + 20]
+    push dword [esi + 16]
+    push dword [esi + 12]
+    push dword [esi + 8]
+    push dword [esi + 4]
+    push dword [esi]
+    mov eax, [esi + 36]
+    mov ebx, [esi + 40]
+    mov ecx, [esi + 44]
+    mov edx, [esi + 48]
+    mov edi, [esi + 56]
+    mov ebp, [esi + 60]
+    mov esi, [esi + 52]
+    iretd
+
+vdm_vm86_resume:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    popfd
+    ret

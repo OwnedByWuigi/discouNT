@@ -20,7 +20,7 @@ global start
 extern kmain
 
 start:
-    mov esp, 0x90000
+    mov esp, kernel_boot_stack_top
     push ebx
     push eax
     call kmain
@@ -29,3 +29,8 @@ start:
 .hang:
     hlt
     jmp .hang
+
+section .bss
+align 16
+kernel_boot_stack: resb 65536
+kernel_boot_stack_top:

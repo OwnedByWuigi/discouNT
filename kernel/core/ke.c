@@ -4,6 +4,9 @@
 #include "mm/mm.h"
 #include "hal.h"
 #include "core/util.h"
+#if defined(__i386__)
+#include "arch/x86/idt.h"
+#endif
 
 static THREAD *current_thread = 0;
 static THREAD *ready_queue = 0;
@@ -81,6 +84,10 @@ void KeAttachCurrentThread(const char *name) {
     ready_queue = thread;
 }
 
+THREAD *KeGetCurrentThread(void) {
+    return current_thread;
+}
+
 HANDLE KeCreateProcess(const char *name) {
     PROCESS *proc = (PROCESS*)kmalloc(sizeof(PROCESS));
     if (!proc) return INVALID_HANDLE;
@@ -125,7 +132,10 @@ HANDLE KeCreateThread(void (*entry)(void *), void *arg, uint32_t stack_size) {
     stack[1] = 0;
     thread->context_esp = (uintptr_t)stack;
 #else
-    uint32_t *stack = (uint32_t*)((uint8_t*)thread->stack + thread->stack_size);
+    uintptr_t stack_top = ((uintptr_t)thread->stack + thread->stack_size) &
+                          ~(uintptr_t)15;
+    uint32_t *stack = (uint32_t*)stack_top;
+    *(--stack) = 0;
     *(--stack) = (uint32_t)KeThreadBootstrap;
     thread->context_esp = (uintptr_t)stack;
 #endif
@@ -187,6 +197,10 @@ static __attribute__((used, noinline)) THREAD *KeSelectNextThread(void) {
     if (current_thread->state == THREAD_RUNNING) current_thread->state = THREAD_READY;
     current_thread = next;
     current_thread->state = THREAD_RUNNING;
+#if defined(__i386__)
+    IdtSetKernelStack((uint32_t)((uintptr_t)current_thread->stack +
+                                 current_thread->stack_size));
+#endif
 
     scheduler_ticks++;
     return current_thread;

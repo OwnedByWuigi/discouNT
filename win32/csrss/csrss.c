@@ -20,6 +20,9 @@
 #include "cpu.h"
 #include "input.h"
 #include "usb.h"
+#if defined(__i386__)
+#include "../../compat/dos/vdm/vdm.h"
+#endif
 
 typedef int (*GuiAppInitFn)(const GUI_APP_API *api);
 typedef GUI_HANDLE (*GuiAppCreateMainWindowFn)(void);
@@ -144,6 +147,7 @@ typedef struct _GUI_APP_INSTANCE {
     GUI_APP_KIND kind;
     volatile int exited;
     int exit_code;
+    uint32_t console_generation;
     GuiAppHandleKeyFn handle_key;
     GuiAppHandleMouseFn handle_mouse;
     GuiAppShouldExitFn should_exit;
@@ -158,6 +162,11 @@ typedef struct _GUI_APP_THREAD_CTX {
     uint16_t wmain_command_line[256];
     uint32_t wwin_command_line[256];
 } GUI_APP_THREAD_CTX;
+
+typedef struct _DOS_APP_THREAD_CTX {
+    char path[256];
+    char command_line[256];
+} DOS_APP_THREAD_CTX;
 
 #define MAX_GUI_APPS 8
 
@@ -192,6 +201,8 @@ static WlxShutdownFn g_wlx_shutdown = 0;
 static WlxDisplaySASNoticeFn g_wlx_display_sas_notice = 0;
 static void *g_gina_context = 0;
 static GUI_HANDLE g_session_class = INVALID_HANDLE;
+static GUI_HANDLE g_dos_class = INVALID_HANDLE;
+static volatile int g_dos_launch_failed = 0;
 static GUI_HANDLE g_lock_window = INVALID_HANDLE;
 static GUI_HANDLE g_logon_window = INVALID_HANDLE;
 static CSRSS_SESSION_STATE g_session_state = CSRSS_SESSION_BOOTING;
@@ -201,6 +212,11 @@ static int g_logon_field = 0;
 static int g_shell_started = 0;
 static char g_logon_user[32];
 static char g_logon_password[32];
+
+static void csrss_dos_wndproc(HANDLE hwnd, uint32_t msg,
+                              uint32_t wParam, uint32_t lParam);
+static void csrss_dos_handle_key(uint8_t scancode, char ascii, uint8_t pressed);
+static int csrss_dos_should_exit(void);
 
 #define WLX_VERSION_1_3             0x00010003U
 #define WLX_SAS_TYPE_CTRL_ALT_DEL   0x00000001U
@@ -240,6 +256,17 @@ static GUI_APP_INSTANCE *csrss_find_app_by_window(GUI_HANDLE hwnd) {
         if (g_gui_apps[i].window == hwnd) return &g_gui_apps[i];
     }
     return 0;
+}
+
+static int csrss_thread_terminated(HANDLE handle) {
+    THREAD *thread;
+    int terminated;
+    if (handle == INVALID_HANDLE) return 1;
+    thread = (THREAD*)ObReferenceObject(handle);
+    if (!thread) return 1;
+    terminated = thread->state == THREAD_TERMINATED;
+    ObDereferenceObject(handle);
+    return terminated;
 }
 
 static uint32_t csrss_translate_key_wparam(const KEYBOARD_EVENT *event) {
@@ -830,6 +857,147 @@ static int csrss_spawn_gui_instance(const char *path, const char *command_line) 
     return 0;
 }
 
+static int csrss_is_dos_image(const char *path, const uint8_t *image,
+                             uint32_t size) {
+    uint32_t pe_offset;
+    int com = 0;
+    int i;
+
+    if (!path || !image || !size) return 0;
+    if (size >= 64 && image[0] == 'M' && image[1] == 'Z') {
+        pe_offset = (uint32_t)image[60] |
+                    ((uint32_t)image[61] << 8) |
+                    ((uint32_t)image[62] << 16) |
+                    ((uint32_t)image[63] << 24);
+        if (pe_offset <= size - 4 &&
+            image[pe_offset] == 'P' && image[pe_offset + 1] == 'E' &&
+            image[pe_offset + 2] == 0 && image[pe_offset + 3] == 0)
+            return 0;
+        return 1;
+    }
+
+    i = (int)strlen(path);
+    if (i >= 4 &&
+        (path[i - 4] == '.') &&
+        (path[i - 3] == 'C' || path[i - 3] == 'c') &&
+        (path[i - 2] == 'O' || path[i - 2] == 'o') &&
+        (path[i - 1] == 'M' || path[i - 1] == 'm'))
+        com = size <= 0xFF00;
+    return com;
+}
+
+#if defined(__i386__)
+static void csrss_dos_wndproc(HANDLE hwnd, uint32_t msg,
+                              uint32_t wParam, uint32_t lParam) {
+    (void)wParam;
+    (void)lParam;
+
+    if (msg == WM_PAINT) {
+        char text[VDM_SCREEN_ROWS][VDM_SCREEN_COLUMNS + 1];
+        WINDOW *win;
+        int left = 0, top = 0;
+        int row;
+
+        VdmReadConsole(&text[0][0], sizeof(text));
+        win = (WINDOW*)ObReferenceObject(hwnd);
+        if (win) {
+            left = win->x + ((win->style & WS_CAPTION) ? 3 : 2);
+            top = win->y + ((win->style & WS_CAPTION) ? 21 : 2);
+            ObDereferenceObject(hwnd);
+        }
+        FbFillRect(left, top, 640, 280, COLOR_BLACK);
+        for (row = 0; row < VDM_SCREEN_ROWS; row++)
+            FbDrawString(left + 8, top + 8 + row * 10, text[row],
+                         COLOR_WHITE, COLOR_BLACK);
+    } else if (msg == WM_CLOSE) {
+        VdmRequestStop();
+        Win32kDestroyWindow(hwnd);
+    }
+}
+
+static void csrss_dos_handle_key(uint8_t scancode, char ascii, uint8_t pressed) {
+    VdmInjectKey(scancode, ascii, pressed);
+}
+
+static int csrss_dos_should_exit(void) {
+    return VdmIsDone() && !g_dos_launch_failed;
+}
+
+static void csrss_dos_thread_main(void *arg) {
+    DOS_APP_THREAD_CTX *ctx = (DOS_APP_THREAD_CTX *)arg;
+    int result = VdmExecuteFile(ctx->path, ctx->command_line);
+    SerialPutString("[CSRSS] DOS launch returned, status=");
+    SerialPrintDec(result < 0 ? (uint32_t)(-result) : (uint32_t)result);
+    SerialPutString(result < 0 ? " (error)\r\n" : "\r\n");
+    if (result < 0) {
+        VdmWriteConsole("\r\nDOS launch failed. Check the serial log.\r\n");
+        g_dos_launch_failed = 1;
+    }
+    kfree(ctx);
+}
+
+static int csrss_spawn_dos_instance(const char *path,
+                                    const char *command_line) {
+    GUI_APP_INSTANCE *app;
+    DOS_APP_THREAD_CTX *ctx;
+    HANDLE thread;
+    int screen_w, screen_h;
+
+    if (g_gui_app_count >= MAX_GUI_APPS) return -1;
+    g_dos_launch_failed = 0;
+    if (g_dos_class == INVALID_HANDLE) {
+        g_dos_class = Win32kRegisterClass("VdmConsole", 0, csrss_dos_wndproc);
+        if (g_dos_class == INVALID_HANDLE) return -1;
+    }
+
+    app = &g_gui_apps[g_gui_app_count];
+    memset(app, 0, sizeof(*app));
+    app->pid = g_next_gui_pid++;
+    bounded_copy(app->path, path, sizeof(app->path));
+    bounded_copy(app->command_line, command_line, sizeof(app->command_line));
+    app->window = INVALID_HANDLE;
+    app->thread = INVALID_HANDLE;
+    app->kind = GUI_APP_KIND_CUSTOM;
+    app->handle_key = csrss_dos_handle_key;
+    app->should_exit = csrss_dos_should_exit;
+    app->console_generation = VdmGetConsoleGeneration();
+
+    screen_w = FbGetWidth();
+    screen_h = FbGetHeight();
+    if (screen_w <= 0) screen_w = 640;
+    if (screen_h <= 0) screen_h = 480;
+    app->window = Win32kCreateWindow("VdmConsole", path,
+                                     screen_w / 2 - 320,
+                                     screen_h / 2 - 160,
+                                     656, 326, WS_OVERLAPPEDWINDOW);
+    if (app->window == INVALID_HANDLE) return -1;
+
+    ctx = (DOS_APP_THREAD_CTX *)kmalloc(sizeof(*ctx));
+    if (!ctx) {
+        Win32kDestroyWindow(app->window);
+        app->window = INVALID_HANDLE;
+        return -1;
+    }
+    bounded_copy(ctx->path, path, sizeof(ctx->path));
+    bounded_copy(ctx->command_line, command_line, sizeof(ctx->command_line));
+    thread = KeCreateThread(csrss_dos_thread_main, ctx, 32768);
+    if (thread == INVALID_HANDLE) {
+        kfree(ctx);
+        Win32kDestroyWindow(app->window);
+        app->window = INVALID_HANDLE;
+        return -1;
+    }
+    app->thread = thread;
+
+    g_gui_app_count++;
+    Win32kActivateWindow(app->window);
+    Win32kShowWindow(app->window);
+    Win32kUpdateWindow(app->window);
+    Win32kRedrawAll();
+    return 0;
+}
+#endif
+
 static int csrss_execute_image(const char *path) {
     char upper_path[256];
     char image_path[256];
@@ -853,6 +1021,17 @@ static int csrss_execute_image(const char *path) {
     args = path + src;
 
     uppercase_copy(upper_path, image_path, sizeof(upper_path));
+#if defined(__i386__)
+    {
+        uint8_t *file_buf = 0;
+        uint32_t file_size = 0;
+        if (CdfsReadFile(upper_path, &file_buf, &file_size)) {
+            int is_dos = csrss_is_dos_image(upper_path, file_buf, file_size);
+            kfree(file_buf);
+            if (is_dos) return csrss_spawn_dos_instance(upper_path, args);
+        }
+    }
+#endif
     if (csrss_spawn_gui_instance(upper_path, args) == 0) {
         return 0;
     }
@@ -1472,19 +1651,36 @@ void CsrssSessionRun(void *mb_info) {
           }
         }
 
+#if defined(__i386__)
+        int dos_console_updated = 0;
+        for (int i = 0; i < g_gui_app_count; i++) {
+            if (g_gui_apps[i].handle_key == csrss_dos_handle_key &&
+                g_gui_apps[i].window != INVALID_HANDLE &&
+                g_gui_apps[i].console_generation != VdmGetConsoleGeneration()) {
+                g_gui_apps[i].console_generation = VdmGetConsoleGeneration();
+                dos_console_updated = 1;
+            }
+        }
+        if (dos_console_updated) Win32kRedrawAll();
+#endif
+
         for (int i = 0; i < g_gui_app_count; ) {
             int remove = 0;
 
             if (g_gui_apps[i].kind == GUI_APP_KIND_CUSTOM) {
                 if (!ObReferenceObject(g_gui_apps[i].window)) {
-                    remove = 1;
+#if defined(__i386__)
+                    if (g_gui_apps[i].handle_key == csrss_dos_handle_key)
+                        VdmRequestStop();
+#endif
+                    remove = csrss_thread_terminated(g_gui_apps[i].thread);
                 } else {
                     ObDereferenceObject(g_gui_apps[i].window);
                     if (g_gui_apps[i].should_exit && g_gui_apps[i].should_exit()) {
                         if (g_gui_apps[i].window != INVALID_HANDLE) {
                             Win32kDestroyWindow(g_gui_apps[i].window);
                         }
-                        remove = 1;
+                        remove = csrss_thread_terminated(g_gui_apps[i].thread);
                     }
                 }
             } else {
@@ -1521,8 +1717,7 @@ void CsrssSessionRun(void *mb_info) {
                     PeFreeImage(g_gui_apps[i].image);
                     g_gui_apps[i].image = 0;
                 }
-                if (g_gui_apps[i].kind != GUI_APP_KIND_CUSTOM &&
-                    g_gui_apps[i].thread != INVALID_HANDLE) {
+                if (g_gui_apps[i].thread != INVALID_HANDLE) {
                     /* Release the owning handle reference.  The temporary
                      * reference above was already dropped. */
                     ObDereferenceObject(g_gui_apps[i].thread);
@@ -1552,6 +1747,13 @@ void CsrssSessionRun(void *mb_info) {
 
             if (!CdfsReadFile(launch_path, &file_buf, &file_size)) {
                 csrss_queue_launch_error(launch_path, "The system cannot find the file specified.");
+#if defined(__i386__)
+            } else if (csrss_is_dos_image(launch_path, file_buf, file_size)) {
+                if (csrss_spawn_dos_instance(launch_path,
+                                             launch_command_line) != 0)
+                    csrss_queue_launch_error(launch_path, "The DOS virtual machine could not be started.");
+                kfree(file_buf);
+#endif
             } else if (((file_size < 64 || file_buf[0] != 0x4D || file_buf[1] != 0x5A) &&
                         (file_size < 4 || *(uint32_t*)file_buf != 0x464C457F))) {
                 csrss_queue_launch_error(launch_path, "The application is not a valid Win32 program.");

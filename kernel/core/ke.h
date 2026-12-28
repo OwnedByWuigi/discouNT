@@ -61,6 +61,7 @@ typedef struct _EVENT {
 
 void KeInit(void);
 void KeAttachCurrentThread(const char *name);
+THREAD *KeGetCurrentThread(void);
 HANDLE KeCreateThread(void (*entry)(void *), void *arg, uint32_t stack_size);
 HANDLE KeCreateThreadEx(void (*entry)(void *), void *arg, uint32_t stack_size, uint32_t target_core);
 uint32_t KeGetProcessorCount(void);

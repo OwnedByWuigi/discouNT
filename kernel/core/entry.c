@@ -211,7 +211,7 @@ void kmain(uint32_t magic, void *mb_info_ptr) {
         SerialDebugInfo("Initializing FreeDOS VDM");
         rc = vdm_init();
         if (rc == VDM_SUCCESS) {
-            vdm_start();  /* never returns */
+            vdm_start();  /* DOS binaries launch through CSRSS. */
         } else {
             SerialPutString("VDM init failed, continuing normal boot\r\n");
         }

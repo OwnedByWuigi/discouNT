@@ -66,7 +66,7 @@ configstart:
 
 DLASortByDriveNo            db 0        ; sort disks by drive order
 InitDiskShowDriveAssignment db 1        ;
-SkipConfigSeconds           db 2        ;
+SkipConfigSeconds           db -1
 ForceLBA                    db 0        ;
 GlobalEnableLBAsupport      db 1        ;
 BootHarddiskSeconds         db 0        ;
