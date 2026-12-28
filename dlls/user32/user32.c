@@ -15,6 +15,8 @@ extern void KeYield(void);
 extern uint32_t GetTickCount(void);
 extern uint32_t GetCurrentProcessId(void);
 extern void SerialPutString(const char *str);
+/* Hex formatter for serial traces (no stdio in this environment). */
+static int u32_trace_hex(char *buf,int *pos,int max,unsigned value){static const char digits[]="0123456789abcdef";char temp[10];int n=0;if(!value)temp[n++]='0';while(value&&n<10){temp[n++]=digits[value&0xF];value>>=4;}while(n-->0&&*pos<max-1)buf[(*pos)++]=temp[n];return *pos;}
 extern void CsrssShutdownSystem(void);
 extern int CdfsReadFile(const char *path, uint8_t **out_buffer, uint32_t *out_size);
 extern const char *PeGetImagePath(void *image_base);
@@ -2714,6 +2716,14 @@ LRESULT DefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
                             HWND root = u32_find_menu_root(win->menu_owner);
                             HWND command_owner = win->menu_owner;
                             UINT command_id = item->id;
+                            /* Capture the menu handle and style BEFORE closing
+                               the popup chain: closing destroys this window's
+                               record (memset to 0), so win->menu and
+                               menu->style would otherwise read back as zero
+                               and the command would be posted with a NULL
+                               HMENU that no later GetMenuItemInfoW can resolve. */
+                            HMENU command_menu = win->menu;
+                            BOOL notify_by_pos = (menu->style & MNS_NOTIFYBYPOS) != 0;
 
                             /* Close the popup before queueing the command.
                                Dispatching it synchronously from the native
@@ -2722,8 +2732,8 @@ LRESULT DefWindowProcW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
                                CSRSS is still processing the mouse event.
                                Queueing lets the input pump return first. */
                             u32_close_popup_chain(root);
-                            if (menu->style & MNS_NOTIFYBYPOS)
-                                PostMessageW(command_owner, WM_MENUCOMMAND, index, (LPARAM)win->menu);
+                            if (notify_by_pos)
+                                PostMessageW(command_owner, WM_MENUCOMMAND, index, (LPARAM)command_menu);
                             else
                                 PostMessageW(command_owner, WM_COMMAND, command_id, 0);
                         }
@@ -4678,7 +4688,8 @@ BOOL EnumDisplayDevicesW(LPCWSTR device,DWORD index,PDISPLAY_DEVICEW display,DWO
 BOOL EnumDisplaySettingsExW(LPCWSTR device,DWORD mode,LPDEVMODEW settings,DWORD flags){(void)device;(void)mode;(void)flags;if(!settings)return FALSE;settings->dmPelsWidth=GetSystemMetrics(SM_CXSCREEN);settings->dmPelsHeight=GetSystemMetrics(SM_CYSCREEN);settings->dmBitsPerPel=32;settings->dmDisplayFrequency=60;settings->dmFields=DM_PELSWIDTH|DM_PELSHEIGHT;return TRUE;}
 UINT ExtractIconExW(LPCWSTR file,int index,HICON *large,HICON *small,UINT count){(void)file;(void)index;if(!count)return 1;if(large)*large=LoadIconW(0,IDI_WINLOGO);if(small)*small=LoadIconW(0,IDI_WINLOGO);return 1;}
 static U32_MENU_ITEM *u32_info_item(U32_MENU*m,UINT item,BOOL pos){if(!m)return 0;if(pos)return item<(UINT)m->count?&m->items[item]:0;for(int i=0;i<m->count;i++)if(m->items[i].id==item)return&m->items[i];return 0;}
-BOOL GetMenuItemInfoW(HMENU h,UINT item,BOOL pos,LPMENUITEMINFOW info){U32_MENU_ITEM*m=u32_info_item(u32_lookup_menu(h),item,pos);if(!m||!info)return FALSE;if(info->fMask&MIIM_ID)info->wID=m->id;if(info->fMask&MIIM_STATE)info->fState=m->flags;if(info->fMask&MIIM_FTYPE)info->fType=m->flags;if(info->fMask&MIIM_SUBMENU)info->hSubMenu=m->submenu;if(info->fMask&MIIM_DATA)info->dwItemData=m->item_data;if(info->fMask&MIIM_BITMAP)info->hbmpItem=m->bitmap;if((info->fMask&MIIM_STRING)&&info->dwTypeData&&info->cch)u32_wstrcpy(info->dwTypeData,m->text,(int)info->cch);return TRUE;}
+static void u32_trace_menu_info(HMENU h,UINT item,U32_MENU*menu){char buf[128];int bp=0;const char*s="[USER32] GetMenuItemInfoW h=0x";while(*s&&bp<(int)sizeof(buf)-1)buf[bp++]=*s++;u32_trace_hex(buf,&bp,sizeof(buf),(unsigned)(uintptr_t)h);s=" item=";while(*s&&bp<(int)sizeof(buf)-1)buf[bp++]=*s++;u32_trace_hex(buf,&bp,sizeof(buf),item);s=menu?" menu=FOUND":" menu=MISSING";while(*s&&bp<(int)sizeof(buf)-1)buf[bp++]=*s++;if(menu){s=" count=";while(*s&&bp<(int)sizeof(buf)-1)buf[bp++]=*s++;u32_trace_hex(buf,&bp,sizeof(buf),menu->count);}buf[bp]=0;SerialPutString(buf);}
+BOOL GetMenuItemInfoW(HMENU h,UINT item,BOOL pos,LPMENUITEMINFOW info){U32_MENU*menu=u32_lookup_menu(h);U32_MENU_ITEM*m;u32_trace_menu_info(h,item,menu);m=u32_info_item(menu,item,pos);if(!m||!info)return FALSE;if(info->fMask&MIIM_ID)info->wID=m->id;if(info->fMask&MIIM_STATE)info->fState=m->flags;if(info->fMask&MIIM_FTYPE)info->fType=m->flags;if(info->fMask&MIIM_SUBMENU)info->hSubMenu=m->submenu;if(info->fMask&MIIM_DATA)info->dwItemData=m->item_data;if(info->fMask&MIIM_BITMAP)info->hbmpItem=m->bitmap;if((info->fMask&MIIM_STRING)&&info->dwTypeData&&info->cch)u32_wstrcpy(info->dwTypeData,m->text,(int)info->cch);return TRUE;}
 BOOL SetMenuItemInfoW(HMENU h,UINT item,BOOL pos,const MENUITEMINFOW *info){U32_MENU_ITEM*m=u32_info_item(u32_lookup_menu(h),item,pos);if(!m||!info)return FALSE;if(info->fMask&MIIM_ID)m->id=info->wID;if(info->fMask&MIIM_STATE)m->flags=info->fState;if(info->fMask&MIIM_FTYPE)m->flags=info->fType;if(info->fMask&MIIM_SUBMENU)m->submenu=info->hSubMenu;if(info->fMask&MIIM_DATA)m->item_data=info->dwItemData;if(info->fMask&MIIM_BITMAP)m->bitmap=info->hbmpItem;if((info->fMask&MIIM_STRING)&&info->dwTypeData)u32_wstrcpy(m->text,info->dwTypeData,64);return TRUE;}
 BOOL InsertMenuItemW(HMENU h,UINT item,BOOL pos,const MENUITEMINFOW *info){U32_MENU*m=u32_lookup_menu(h);int at;if(!m||!info||m->count>=32)return FALSE;at=pos&&(int)item>=0&&(int)item<=m->count?(int)item:m->count;for(int i=m->count;i>at;i--)m->items[i]=m->items[i-1];memset(&m->items[at],0,sizeof(m->items[at]));m->count++;return SetMenuItemInfoW(h,(UINT)at,TRUE,info);}
 BOOL GetMenuInfo(HMENU menu,LPMENUINFO info){U32_MENU*m=u32_lookup_menu(menu);if(!m||!info)return FALSE;if(info->fMask&MIM_STYLE)info->dwStyle=m->style;if(info->fMask&MIM_MENUDATA)info->dwMenuData=m->menu_data;return TRUE;}

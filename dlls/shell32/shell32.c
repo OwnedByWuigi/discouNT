@@ -12,23 +12,139 @@ static int g_about_result = IDOK;
 static HICON g_about_icon = 0;
 
 /* Explorer traditionally calls shell32 ordinal 61.  Our ELF DLL exports by
-   name, so provide the public spelling and let Explorer resolve it safely. */
+   name, so provide the public spelling and let Explorer resolve it safely.
+
+   The Start menu's "Run..." item shows a real Run dialog: an Open: field
+   with OK/Cancel, and the typed command line is executed through
+   ShellExecuteW.  The child controls are USER32's built-in Edit/Button/
+   Static types, which it paints, focuses and feeds keyboard input to. */
+
+#define IDC_RUN_OPEN 1001
+
+extern void SerialPutString(const char *text);
+#define RUN_TRACE(s) SerialPutString("[SHELL32] " s "\r\n")
+
+static int g_run_result = IDCANCEL;
+
+static void sh_ensure_control_classes(void)
+{
+    static int done = 0;
+    static const WCHAR *names[] = { L"Edit", L"Button", L"Static" };
+    int i;
+    if (done) return;
+    done = 1;
+    for (i = 0; i < 3; i++) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpszClassName = names[i];
+        /* RegisterClassW fails harmlessly when user32 already knows the
+           built-in control class (e.g. from a dialog template). */
+        RegisterClassW(&wc);
+    }
+}
+
+static void sh_run_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_CLOSE:
+        RUN_TRACE("Run dialog: WM_CLOSE");
+        DestroyWindow(hwnd);
+        return;
+    case WM_COMMAND:
+        RUN_TRACE("Run dialog: WM_COMMAND");
+        if (LOWORD(wParam) == IDOK) {
+            WCHAR cmd[260];
+            int i = 0;
+            if (GetDlgItemTextW(hwnd, IDC_RUN_OPEN, cmd, 256) > 0) {
+                /* split "program arguments" at the first space */
+                while (cmd[i] && cmd[i] != L' ') i++;
+                if (cmd[i]) {
+                    cmd[i] = 0;
+                    ShellExecuteW(hwnd, NULL, cmd, cmd + i + 1, NULL, SW_SHOWNORMAL);
+                } else {
+                    ShellExecuteW(hwnd, NULL, cmd, NULL, NULL, SW_SHOWNORMAL);
+                }
+            }
+            g_run_result = IDOK;
+            DestroyWindow(hwnd);
+            return;
+        }
+        if (LOWORD(wParam) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 void WINAPI RunFileDlg(HWND owner, HICON icon, const char *dir,
                        const char *title, const char *desc, DWORD flags)
 {
-    STARTUPINFOW startup;
-    PROCESS_INFORMATION process;
-    WCHAR command[] = L"/DISCOUNT/SYSTEM32/CMD.EXE";
+    static int class_registered = 0;
+    WNDCLASSW wc;
+    MSG msg;
+    HWND hwnd, edit;
+    int x, y;
+
     (void)icon;
     (void)dir;
     (void)title;
     (void)desc;
     (void)flags;
     (void)owner;
-    ZeroMemory(&startup, sizeof(startup));
-    ZeroMemory(&process, sizeof(process));
-    startup.cb = sizeof(startup);
-    CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process);
+
+    RUN_TRACE("RunFileDlg entered");
+
+    sh_ensure_control_classes();
+
+    if (!class_registered) {
+        memset(&wc, 0, sizeof(wc));
+        wc.lpszClassName = L"ShellRunWindow";
+        wc.lpfnWndProc = (WNDPROC)sh_run_wndproc;
+        if (!RegisterClassW(&wc)) { RUN_TRACE("RunFileDlg: RegisterClassW failed"); return; }
+        class_registered = 1;
+        RUN_TRACE("RunFileDlg: class registered");
+    }
+
+    x = (GetSystemMetrics(SM_CXSCREEN) - 262) / 2;
+    y = (GetSystemMetrics(SM_CYSCREEN) - 84) / 2;
+    if (x < 0) x = 40;
+    if (y < 0) y = 40;
+
+    g_run_result = IDCANCEL;
+    hwnd = CreateWindowExW(0, L"ShellRunWindow", L"Run",
+                           WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                           x, y, 262, 84, NULL, NULL, NULL, NULL);
+    if (!hwnd) { RUN_TRACE("RunFileDlg: CreateWindowExW failed"); return; }
+    RUN_TRACE("RunFileDlg: window created");
+
+    CreateWindowExW(0, L"Static", L"Open:", WS_CHILD | WS_VISIBLE,
+                    10, 11, 34, 10, hwnd, NULL, NULL, NULL);
+    edit = CreateWindowExW(0, L"Edit", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                           48, 8, 202, 14, hwnd, (HMENU)(uintptr_t)IDC_RUN_OPEN, NULL, NULL);
+    CreateWindowExW(0, L"Button", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                    144, 36, 52, 16, hwnd, (HMENU)(uintptr_t)IDOK, NULL, NULL);
+    CreateWindowExW(0, L"Button", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                    200, 36, 52, 16, hwnd, (HMENU)(uintptr_t)IDCANCEL, NULL, NULL);
+
+    RUN_TRACE("RunFileDlg: controls created");
+    if (!edit) RUN_TRACE("RunFileDlg: edit control missing");
+
+    if (edit) SetFocus(edit);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    /* Modal loop, same pattern as the About dialog: the dialog owns the
+       thread until OK/Cancel destroys the window. */
+    RUN_TRACE("RunFileDlg: entering modal loop");
+    while (IsWindow(hwnd) && GetMessageW(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    RUN_TRACE("RunFileDlg: modal loop exited");
 }
 
 static int sh_wstrlen(const WCHAR *s) {

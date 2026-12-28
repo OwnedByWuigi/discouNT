@@ -30,6 +30,39 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 
+extern void SerialPutString(const char *text);
+#define EXPL_TRACE(s) SerialPutString("[EXPLORER] " s "\r\n")
+
+/* Minimal decimal formatter for serial traces (no stdio in this environment). */
+static void trace_append_uint(char *buf, int *pos, int max, unsigned value)
+{
+    char temp[12];
+    int count = 0;
+    if (value == 0) { if (*pos < max - 1) buf[(*pos)++] = '0'; return; }
+    while (value && count < (int)sizeof(temp)) { temp[count++] = (char)('0' + (value % 10)); value /= 10; }
+    while (count-- && *pos < max - 1) buf[(*pos)++] = temp[count];
+}
+
+static void trace_menu_command(UINT index, UINT id, BOOL info_ok, int has_data)
+{
+    char buf[96];
+    int pos = 0;
+    const char *head = "[EXPLORER] WM_MENUCOMMAND index=";
+    while (*head && pos < (int)sizeof(buf) - 1) buf[pos++] = *head++;
+    trace_append_uint(buf, &pos, sizeof(buf), index);
+    head = " id=";
+    while (*head && pos < (int)sizeof(buf) - 1) buf[pos++] = *head++;
+    trace_append_uint(buf, &pos, sizeof(buf), id);
+    head = " info_ok=";
+    while (*head && pos < (int)sizeof(buf) - 1) buf[pos++] = *head++;
+    buf[pos++] = info_ok ? '1' : '0';
+    head = " data=";
+    while (*head && pos < (int)sizeof(buf) - 1) buf[pos++] = *head++;
+    trace_append_uint(buf, &pos, sizeof(buf), has_data ? 1 : 0);
+    buf[pos] = 0;
+    SerialPutString(buf);
+}
+
 struct menu_item
 {
     struct list entry;
@@ -388,17 +421,15 @@ static void fill_menu(struct menu_item* item)
 
 static void run_dialog(void)
 {
-    void (WINAPI *pRunFileDlg)(HWND owner, HICON icon, const char *dir,
-                               const char *title, const char *desc, DWORD flags);
-    HMODULE hShell32;
-
-    hShell32 = LoadLibraryW(L"shell32.dll");
-    pRunFileDlg = hShell32 ? (void*)GetProcAddress(hShell32, "RunFileDlg") : NULL;
-
-    if (pRunFileDlg)
-        pRunFileDlg(NULL, NULL, NULL, NULL, NULL, 0);
-
-    if (hShell32) FreeLibrary(hShell32);
+    /* Explorer already imports shell32 directly (SHGetDesktopFolder and
+       friends), so call RunFileDlg like any other shell32 export instead of
+       going through LoadLibrary/GetProcAddress, which silently no-ops when
+       the loader cannot resolve the module or the entry point. */
+    extern void WINAPI RunFileDlg(HWND owner, HICON icon, const char *dir,
+                                  const char *title, const char *desc, DWORD flags);
+    EXPL_TRACE("run_dialog: calling RunFileDlg");
+    RunFileDlg(NULL, NULL, NULL, NULL, NULL, 0);
+    EXPL_TRACE("run_dialog: RunFileDlg returned");
 }
 
 static void shut_down(HWND hwnd)
@@ -438,18 +469,24 @@ LRESULT menu_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             HMENU hmenu = (HMENU)lparam;
             struct menu_item* item;
             MENUITEMINFOW mii;
+            BOOL info_ok;
 
             mii.cbSize = sizeof(mii);
             mii.fMask = MIIM_DATA|MIIM_ID;
-            GetMenuItemInfoW(hmenu, wparam, TRUE, &mii);
+            mii.wID = 0;
+            mii.dwItemData = 0;
+            info_ok = GetMenuItemInfoW(hmenu, wparam, TRUE, &mii);
             item = (struct menu_item*)mii.dwItemData;
 
+            trace_menu_command(wparam, mii.wID, info_ok, item != NULL);
             if (item)
                 exec_item(item);
             else if (mii.wID == MENU_ID_RUN)
                 run_dialog();
             else if (mii.wID == MENU_ID_EXIT)
                 shut_down(hwnd);
+            else
+                EXPL_TRACE("WM_MENUCOMMAND: unknown command, no item data");
 
             destroy_menus();
 
@@ -485,6 +522,7 @@ void do_startmenu(HWND hwnd)
 
     destroy_menus();
 
+    EXPL_TRACE("creating start menu");
     TRACE( "creating start menu\n" );
 
     root_menu.menuhandle = public_startmenu.menuhandle = user_startmenu.menuhandle = CreatePopupMenu();
