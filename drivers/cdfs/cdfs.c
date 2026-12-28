@@ -12,6 +12,82 @@ static int cdfs_name_equal(const char *a, const char *b) {
     }
     return a[i] == 0 && b[i] == 0;
 }
+
+static int cdfs_is_joliet_descriptor(const uint8_t *sector) {
+    return sector[0] == 2 && sector[88] == '%' && sector[89] == '/' &&
+           (sector[90] == '@' || sector[90] == 'C' || sector[90] == 'E');
+}
+
+static int cdfs_get_root_directory(uint32_t *out_lba, uint32_t *out_size,
+                                   int *out_joliet) {
+    uint8_t sector[CDFS_SECTOR_SIZE];
+    uint32_t primary_lba = 0, primary_size = 0;
+    uint32_t joliet_lba = 0, joliet_size = 0;
+    int have_primary = 0, have_joliet = 0;
+
+    for (uint32_t lba = 16; lba < 272; ++lba) {
+        if (!CdfsReadSector(lba, sector) ||
+            sector[1] != 'C' || sector[2] != 'D' || sector[3] != '0' ||
+            sector[4] != '0' || sector[5] != '1' || sector[6] != 1)
+            break;
+
+        if (sector[0] == 1 || cdfs_is_joliet_descriptor(sector)) {
+            const uint8_t *root = sector + 156;
+            if (root[0] < 34 || !(root[25] & 0x02)) continue;
+            if (sector[0] == 1 && !have_primary) {
+                primary_lba = *(const uint32_t *)(root + 2);
+                primary_size = *(const uint32_t *)(root + 10);
+                have_primary = 1;
+            } else if (cdfs_is_joliet_descriptor(sector) && !have_joliet) {
+                joliet_lba = *(const uint32_t *)(root + 2);
+                joliet_size = *(const uint32_t *)(root + 10);
+                have_joliet = 1;
+            }
+        }
+
+        if (sector[0] == 255) break;
+    }
+
+    if (have_joliet) {
+        *out_lba = joliet_lba;
+        *out_size = joliet_size;
+        *out_joliet = 1;
+        return 1;
+    }
+    if (have_primary) {
+        *out_lba = primary_lba;
+        *out_size = primary_size;
+        *out_joliet = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int cdfs_decode_identifier(const uint8_t *identifier, uint8_t length,
+                                  int joliet, char *name, uint32_t capacity) {
+    uint32_t i, used = 0;
+    if (!capacity) return 0;
+
+    if (joliet) {
+        if (length & 1) return 0;
+        for (i = 0; i < length; i += 2) {
+            uint16_t ch = (uint16_t)((identifier[i] << 8) | identifier[i + 1]);
+            if (ch == ';') break;
+            if (ch > 0x7f || used + 1 >= capacity) return 0;
+            name[used++] = (char)ch;
+        }
+    } else {
+        for (i = 0; i < length; ++i) {
+            if (identifier[i] == ';') break;
+            if (used + 1 >= capacity) return 0;
+            name[used++] = (char)identifier[i];
+        }
+    }
+
+    name[used] = 0;
+    return used != 0;
+}
+
 #include "io/port.h"
 #include "serial.h"
 #include "mm/mm.h"
@@ -370,15 +446,11 @@ int CdfsFindFile(const char *path, uint32_t *out_lba, uint32_t *out_size) {
     char component[256];
     const char *cursor;
     int component_result;
+    int joliet;
     if (!cdrom_ready || !path || !out_lba || !out_size) return 0;
     
-    // Read primary descriptor to get root directory
-    uint8_t sector[CDFS_SECTOR_SIZE];
-    if (!CdfsReadSector(16, sector)) return 0;
-    
-    uint8_t *root_record = sector + 156;
-    uint32_t dir_lba = *(uint32_t*)(root_record + 2);
-    uint32_t dir_size = *(uint32_t*)(root_record + 10);
+    uint32_t dir_lba, dir_size;
+    if (!cdfs_get_root_directory(&dir_lba, &dir_size, &joliet)) return 0;
     
     SerialPutString("[CDFS] Finding: ");
     SerialPutString(path);
@@ -399,15 +471,19 @@ int CdfsFindFile(const char *path, uint32_t *out_lba, uint32_t *out_size) {
         uint8_t *dir_buf = (uint8_t*)kmalloc(sectors * CDFS_SECTOR_SIZE);
         if (!dir_buf) return 0;
         
-        for (uint32_t i = 0; i < sectors; i++)
-            CdfsReadSector(dir_lba + i, dir_buf + i * CDFS_SECTOR_SIZE);
+        for (uint32_t i = 0; i < sectors; i++) {
+            if (!CdfsReadSector(dir_lba + i, dir_buf + i * CDFS_SECTOR_SIZE)) {
+                kfree(dir_buf);
+                return 0;
+            }
+        }
         
         int off = 0;
         int found = 0;
         uint32_t found_lba = 0, found_size = 0;
         int found_is_dir = 0;
         
-        while (off < (int)(sectors * CDFS_SECTOR_SIZE)) {
+        while (off < (int)dir_size) {
             uint8_t len = dir_buf[off];
             if (len == 0) {
                 int next_sector_off = ((off / CDFS_SECTOR_SIZE) + 1) * CDFS_SECTOR_SIZE;
@@ -415,19 +491,20 @@ int CdfsFindFile(const char *path, uint32_t *out_lba, uint32_t *out_size) {
                 off = next_sector_off;
                 continue;
             }
+            if (len < 34 || (uint32_t)off + len > sectors * CDFS_SECTOR_SIZE)
+                break;
             
             uint8_t flags = dir_buf[off + 25];
             uint8_t name_len = dir_buf[off + 32];
-            char *name = (char*)(dir_buf + off + 33);
+            const uint8_t *identifier = dir_buf + off + 33;
             
-            // Build entry name (strip version)
             char entry_name[256];
-            int ei = 0;
-            for (int i = 0; i < name_len && ei < 254; i++) {
-                if (name[i] == ';') break;
-                entry_name[ei++] = name[i];
+            if ((uint32_t)name_len > len - 33 ||
+                !cdfs_decode_identifier(identifier, name_len, joliet,
+                                        entry_name, sizeof(entry_name))) {
+                off += len;
+                continue;
             }
-            entry_name[ei] = 0;
             
             SerialPutString("[CDFS]   Entry: ");
             SerialPutString(entry_name);

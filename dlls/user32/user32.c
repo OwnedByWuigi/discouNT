@@ -1358,7 +1358,13 @@ static int u32_popup_item_height(const U32_MENU_ITEM *item) {
 }
 
 static void u32_destroy_subtree(HWND hwnd) {
+    U32_WINDOW *win = u32_lookup_window(hwnd);
     int i;
+    if (win && win->popup_menu) {
+        HWND popup = win->popup_menu;
+        win->popup_menu = NULL;
+        if (popup != hwnd) u32_destroy_subtree(popup);
+    }
     for (i = MAX_U32_WINDOWS - 1; i >= 0; i--) {
         if (g_windows[i].used && g_windows[i].parent == hwnd) {
             u32_destroy_subtree(g_windows[i].hwnd);

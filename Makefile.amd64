@@ -5,6 +5,7 @@ NASM := nasm
 ISO_NAME := ntos-amd64.iso
 ISO_DIR := $(BUILD_DIR)/iso
 DISCOUNT_DIR := $(ISO_DIR)/DISCOUNT
+START_MENU_PROGRAMS_DIR := $(DISCOUNT_DIR)/PROGRAMDATA/MICROSOFT/WINDOWS/START MENU/PROGRAMS
 FONT_SOURCES := $(wildcard media/fonts/*.ttf)
 MEDIA_FILES := $(wildcard media/audio/*)
 MEDIA_DIR := $(DISCOUNT_DIR)/Media
@@ -69,9 +70,10 @@ all: iso
 
 userspace: $(NATIVE_DLLS) $(NATIVE_APPS) $(NATIVE_BOOTSTRAP) $(NATIVE_SUPPORT) $(NATIVE_DRIVERS)
 
-iso: $(KERNEL) userspace $(MAIN_GRP) $(MEDIA_FILES) $(WALLPAPER_STAMP)
+iso: $(KERNEL) userspace $(MAIN_GRP) $(MEDIA_FILES) $(WALLPAPER_STAMP) tools/create_shortcut.py
 	@rm -rf $(DISCOUNT_DIR)
 	@mkdir -p $(DISCOUNT_DIR)/SYSTEM32 $(ISO_DIR)/boot/grub
+	@mkdir -p "$(START_MENU_PROGRAMS_DIR)"
 	@mkdir -p $(DISCOUNT_DIR)/SYSTEM32/DRIVERS
 	@mkdir -p $(DISCOUNT_DIR)/SYSTEM32/FONTS
 	@mkdir -p $(DISCOUNT_DIR)/SYSTEM32/CONFIG
@@ -88,6 +90,12 @@ iso: $(KERNEL) userspace $(MAIN_GRP) $(MEDIA_FILES) $(WALLPAPER_STAMP)
 	@for image in $(NATIVE_DLLS) $(NATIVE_APPS) $(NATIVE_BOOTSTRAP) $(NATIVE_SUPPORT); do \
 		cp "$$image" "$(DISCOUNT_DIR)/SYSTEM32/$$(basename "$$image" | tr '[:lower:]' '[:upper:]')"; \
 	done
+	python3 tools/create_shortcut.py "$(START_MENU_PROGRAMS_DIR)/CMD.EXE.lnk" '\DISCOUNT\SYSTEM32\CMD.EXE'
+	@if [ -f "$(DISCOUNT_DIR)/SYSTEM32/DOS/COMMAND.COM" ]; then \
+		python3 tools/create_shortcut.py "$(START_MENU_PROGRAMS_DIR)/COMMAND.COM.lnk" '\DISCOUNT\SYSTEM32\DOS\COMMAND.COM'; \
+	else \
+		rm -f "$(START_MENU_PROGRAMS_DIR)/COMMAND.COM.lnk"; \
+	fi
 	@for driver in $(NATIVE_DRIVERS); do \
 		cp "$$driver" "$(DISCOUNT_DIR)/SYSTEM32/DRIVERS/$$(basename "$$driver" | tr '[:lower:]' '[:upper:]')"; \
 	done
@@ -99,7 +107,7 @@ iso: $(KERNEL) userspace $(MAIN_GRP) $(MEDIA_FILES) $(WALLPAPER_STAMP)
 	done
 	cp boot/grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	@rm -rf $(ISO_DIR)/SYSTEM32 $(ISO_DIR)/Media $(ISO_DIR)/Web $(ISO_DIR)/APPS $(ISO_DIR)/Main.grp $(ISO_DIR)/progman.ini
-	grub-mkrescue -o $(ISO_NAME) $(ISO_DIR) -volid DISCOUNT
+	grub-mkrescue -o $(ISO_NAME) $(ISO_DIR) -volid DISCOUNT -J
 
 $(WALLPAPER_STAMP): $(WALLPAPER_FILES) tools/prepare_wallpapers.py
 	@mkdir -p "$(WEB_DIR)"

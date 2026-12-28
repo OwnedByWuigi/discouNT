@@ -408,4 +408,141 @@ HINSTANCE WINAPI ShellExecuteA(HWND hwnd,LPCSTR operation,LPCSTR file,LPCSTR par
     sh_ansi_to_wide(wdir,directory,260); sh_ansi_to_wide(wop,operation,32);
     return ShellExecuteW(hwnd,wop,wfile,parameters?wparams:0,directory?wdir:0,show);
 }
-BOOL WINAPI ShellExecuteExW(LPSHELLEXECUTEINFOW info){HINSTANCE result;if(!info)return FALSE;if((info->fMask&SEE_MASK_IDLIST)&&info->lpIDList){WCHAR path[MAX_PATH];if(!SHGetPathFromIDListW(info->lpIDList,path))return FALSE;result=ShellExecuteW(info->hwnd,info->lpVerb,path,info->lpParameters,info->lpDirectory,info->nShow);}else result=ShellExecuteW(info->hwnd,info->lpVerb,info->lpFile,info->lpParameters,info->lpDirectory,info->nShow);info->hInstApp=result;return (ULONG_PTR)result>32;}
+
+static uint32_t sh_link_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int sh_link_string(const uint8_t *info, uint32_t size, uint32_t offset,
+                          int unicode, WCHAR *out, uint32_t capacity) {
+    uint32_t i = 0;
+    if (!offset || offset >= size || !capacity) return 0;
+    if (unicode) {
+        while (offset + i * 2 + 1 < size && i < capacity - 1) {
+            WCHAR ch = (WCHAR)(info[offset + i * 2] |
+                               ((uint16_t)info[offset + i * 2 + 1] << 8));
+            if (!ch) {
+                out[i] = 0;
+                return 1;
+            }
+            out[i++] = ch;
+        }
+    } else {
+        while (offset + i < size && i < capacity - 1) {
+            uint8_t ch = info[offset + i];
+            if (!ch) {
+                out[i] = 0;
+                return 1;
+            }
+            out[i++] = ch;
+        }
+    }
+    return 0;
+}
+
+static int sh_is_link_file(LPCWSTR path) {
+    int length = sh_wstrlen(path);
+    if (length < 4) return 0;
+    path += length - 4;
+    return path[0] == L'.' &&
+           (path[1] == L'l' || path[1] == L'L') &&
+           (path[2] == L'n' || path[2] == L'N') &&
+           (path[3] == L'k' || path[3] == L'K');
+}
+
+static int sh_read_link_target(LPCWSTR path, WCHAR *target, uint32_t capacity) {
+    static const uint8_t shell_link_clsid[16] =
+        {0x01,0x14,0x02,0x00,0x00,0x00,0x00,0x00,
+         0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46};
+    HANDLE file;
+    uint8_t *data = NULL;
+    DWORD size, read = 0;
+    uint32_t link_size, header_size, base_offset, suffix_offset;
+    uint32_t base_unicode_offset = 0, suffix_unicode_offset = 0;
+    const uint8_t *info;
+    WCHAR base[MAX_PATH], suffix[MAX_PATH];
+    uint32_t pos = 0, i, base_length, suffix_length;
+    int success = 0;
+
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    size = GetFileSize(file, NULL);
+    if (size < 80 || size > 65536) goto done;
+    data = CoTaskMemAlloc(size);
+    if (!data || !ReadFile(file, data, size, &read, NULL) || read != size)
+        goto done;
+    if (sh_link_u32(data) != 0x4C ||
+        memcmp(data + 4, shell_link_clsid, sizeof(shell_link_clsid)) ||
+        !(sh_link_u32(data + 20) & 0x2))
+        goto done;
+
+    info = data + 0x4C;
+    link_size = sh_link_u32(info);
+    header_size = sh_link_u32(info + 4);
+    if (link_size < 0x1C || link_size > size - 0x4C ||
+        header_size < 0x1C || header_size > link_size ||
+        !(sh_link_u32(info + 8) & 1))
+        goto done;
+    base_offset = sh_link_u32(info + 16);
+    suffix_offset = sh_link_u32(info + 24);
+    if (header_size >= 0x24) {
+        base_unicode_offset = sh_link_u32(info + 28);
+        suffix_unicode_offset = sh_link_u32(info + 32);
+    }
+
+    if (base_unicode_offset && suffix_unicode_offset &&
+        sh_link_string(info, link_size, base_unicode_offset, 1, base, MAX_PATH) &&
+        sh_link_string(info, link_size, suffix_unicode_offset, 1, suffix, MAX_PATH)) {
+        /* Prefer the Unicode paths when the shortcut provides them. */
+    } else if (!sh_link_string(info, link_size, base_offset, 0, base, MAX_PATH) ||
+               !sh_link_string(info, link_size, suffix_offset, 0, suffix, MAX_PATH)) {
+        goto done;
+    }
+
+    if (!capacity) goto done;
+    base_length = sh_wstrlen(base);
+    suffix_length = sh_wstrlen(suffix);
+    if (!base_length || base_length + (suffix_length ? suffix_length + 1 : 0) >= capacity)
+        goto done;
+    for (i = 0; i < base_length; i++)
+        target[pos++] = base[i];
+    if (suffix_length) {
+        if (target[pos - 1] != L'\\' && target[pos - 1] != L'/')
+            target[pos++] = L'\\';
+        for (i = 0; i < suffix_length; i++)
+            target[pos++] = suffix[i];
+    }
+    target[pos] = 0;
+    success = 1;
+
+done:
+    if (data) CoTaskMemFree(data);
+    CloseHandle(file);
+    return success;
+}
+
+BOOL WINAPI ShellExecuteExW(LPSHELLEXECUTEINFOW info) {
+    WCHAR id_path[MAX_PATH], link_target[MAX_PATH];
+    LPCWSTR file;
+    HINSTANCE result;
+    if (!info) return FALSE;
+    if ((info->fMask & SEE_MASK_IDLIST) && info->lpIDList) {
+        if (!SHGetPathFromIDListW(info->lpIDList, id_path)) return FALSE;
+        file = id_path;
+    } else {
+        file = info->lpFile;
+    }
+    if (sh_is_link_file(file)) {
+        if (!sh_read_link_target(file, link_target, MAX_PATH)) {
+            info->hInstApp = (HINSTANCE)(ULONG_PTR)2;
+            return FALSE;
+        }
+        file = link_target;
+    }
+    result = ShellExecuteW(info->hwnd, info->lpVerb, file, info->lpParameters,
+                           info->lpDirectory, info->nShow);
+    info->hInstApp = result;
+    return (ULONG_PTR)result > 32;
+}
