@@ -42,6 +42,7 @@ CPPFLAGS := \
 	-Iwin32/w32k \
 	-Iwin32/smss \
 	-Iwin32/csrss \
+	-Icompat/dos/vdm \
 	-Icompat/png
 
 WDF_PLATFORM_CPPFLAGS := -Icompat/wdf/platform/include
@@ -106,6 +107,7 @@ KERNEL_CORE_SRCS := \
 	win32/csrss/csrss.c \
 	win32/smss/smss_init.c \
 	win32/smss/smss.c \
+	compat/dos/vdm/vdm.c \
 	kernel/core/entry.c \
 	kernel/core/boot_anim.c
 
@@ -200,9 +202,88 @@ loongarch64:
 run-loongarch64:
 	$(MAKE) -f Makefile.loongarch64 run
 
+# FreeDOS VDM support (always enabled by default)
+# Set VDM=0 to disable.
+VDM_ENABLED ?= 1
+
 all: $(ISO_NAME)
+ifdef VDM_ENABLED
+ifeq ($(FDOS_TOOLCHAIN_OK),1)
+all: dos
+endif
+endif
 
 kernel: $(KERNEL_ELF)
+
+# ---------------------------------------------------------------------------
+# FreeDOS: build kernel + command.com with the ia16-elf toolchain, then lay
+# the results out under SYSTEM32/DOS (the ISO's DISCOUNT/SYSTEM32, i.e.
+# discouNT/system32/dos on the finished disc) together with VDM monitor files.
+# ---------------------------------------------------------------------------
+
+# Staging directory on the source side; copied into SYSTEM32/DOS on pack.
+DOS_STAGING_DIR := $(BUILD_DIR)/dos
+
+ifdef VDM_ENABLED
+
+FDOS_KERNEL_DIR := compat/dos/kernel
+FDOS_KERNEL_BIN := $(FDOS_KERNEL_DIR)/bin/kgc8632.sys
+FDOS_BOOT_BIN   := $(FDOS_KERNEL_DIR)/boot/fat32lba.bin
+FDOS_COMMAND_DIR := compat/dos/command
+FDOS_COMMAND_BIN := $(FDOS_COMMAND_DIR)/command.com
+
+# Toolchain check: require ia16-elf-gcc and nasm
+FDOS_TOOLCHAIN_OK := $(shell command -v ia16-elf-gcc >/dev/null 2>&1 && command -v nasm >/dev/null 2>&1 && echo 1)
+
+# Build FreeDOS whenever VDM is enabled and the toolchain is present.
+# `dos` builds kernel + command.com and stages them into SYSTEM32/DOS.
+.PHONY: dos fdos
+ifeq ($(FDOS_TOOLCHAIN_OK),1)
+
+dos fdos: $(FDOS_KERNEL_BIN) $(FDOS_COMMAND_BIN) $(DOS_STAGING_DIR)/.stamp
+
+# FreeDOS kernel (ia16-elf-gcc build produces bin/kgc8632.sys)
+# NOTE: the FreeDOS kernel/FreeCOM builds are NOT parallel-safe (their
+# makefiles generate response/config files with `echo >>` while other
+# jobs compile). Force -j1 for all FreeDOS sub-builds even when the top
+# level was invoked with -jN.
+$(FDOS_KERNEL_BIN):
+	@echo "Building FreeDOS kernel (ia16-elf)..."
+	@$(MAKE) -j1 -C $(FDOS_KERNEL_DIR) COMPILER=gcc all
+	@test -f $(FDOS_KERNEL_BIN) || { echo "ERROR: FreeDOS kernel build did not produce $(FDOS_KERNEL_BIN)"; exit 1; }
+	@echo "FreeDOS kernel build complete: $@"
+
+# FreeCOM (command.com) - the FreeCOM build script handles its own sub-makes
+$(FDOS_COMMAND_BIN):
+	@echo "Building FreeCOM command.com (ia16-elf)..."
+	@cd $(FDOS_COMMAND_DIR) && MAKEFLAGS= ./build.sh gcc
+	@test -f $(FDOS_COMMAND_BIN) || { echo "ERROR: FreeCOM build did not produce $(FDOS_COMMAND_BIN)"; exit 1; }
+	@echo "FreeCOM build complete: $@"
+
+# Stage kernel, boot sector and command.com into build/dos and SYSTEM32/DOS
+$(DOS_STAGING_DIR)/.stamp: $(FDOS_KERNEL_BIN) $(FDOS_COMMAND_BIN) $(FDOS_BOOT_BIN) $(wildcard compat/dos/vdm/*)
+	@echo "Staging DOS files into SYSTEM32/DOS..."
+	@mkdir -p $(DOS_STAGING_DIR)
+	@cp $(FDOS_KERNEL_BIN) $(DOS_STAGING_DIR)/KERNEL.SYS
+	@cp $(FDOS_BOOT_BIN)   $(DOS_STAGING_DIR)/BOOTSECT.BIN
+	@cp $(FDOS_COMMAND_BIN) $(DOS_STAGING_DIR)/COMMAND.COM
+	@cp compat/dos/vdm/vdm.c     $(DOS_STAGING_DIR)/VDM.C
+	@cp compat/dos/vdm/vdm.h     $(DOS_STAGING_DIR)/VDM.H
+	@cp compat/dos/vdm/README.md $(DOS_STAGING_DIR)/README.TXT 2>/dev/null || true
+	@mkdir -p $(SYSTEM32_DIR)/DOS
+	@cp $(DOS_STAGING_DIR)/* $(SYSTEM32_DIR)/DOS/
+	@touch $@
+	@echo "DOS staging complete: $(SYSTEM32_DIR)/DOS"
+
+else
+# Toolchain missing: warn but keep the rest of the build working
+dos fdos:
+	@echo "WARNING: ia16-elf-gcc and nasm not found - skipping FreeDOS kernel/command.com build."
+	@echo "         Install the ia16-elf GCC toolchain + nasm, then run 'make dos'."
+
+endif
+
+endif
 
 dlls: $(DLL_OUTPUTS) $(WININET_DLL) $(MSGINA_DLL) $(WIN32K_DLL)
 
@@ -379,7 +460,10 @@ $(WHOAMI_APP): apps/whoami/main.c apps/whoami/compat.c apps/whoami/entry.c kerne
 
 $(EXPLORER_APP): $(EXPLORER_SRCS)
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) -Iapps/explorer -m32 -ffreestanding -nostdlib -nostartfiles -fno-builtin -fno-stack-protector -fPIC -shared -Wl,-Bsymbolic \
+	@# -fshort-wchar is mandatory: every DLL (and every other app) uses the
+	@# 16-bit wchar_t ABI.  Without it Explorer would hand 32-bit wchar
+	@# strings to user32/shell32, corrupting every wide API call.
+	$(CC) $(CPPFLAGS) -Iapps/explorer -fshort-wchar -m32 -ffreestanding -nostdlib -nostartfiles -fno-builtin -fno-stack-protector -fPIC -shared -Wl,-Bsymbolic \
 		-Wl,-e,wWinMain -o $@ $(EXPLORER_SRCS)
 
 $(RUNDLL32_APP): apps/rundll32/rundll32.c include/win32/windows.h include/win32/string.h include/win32/stdlib.h
@@ -518,6 +602,13 @@ $(WALLPAPER_STAMP): $(WALLPAPER_FILES) tools/prepare_wallpapers.py
 
 $(SYSTEM32_DIR)/.stamp: $(DLL_OUTPUTS) $(WININET_DLL) $(MSGINA_DLL) $(BUILT_APP_FILES) $(UMDFHOST_APP) $(WAVPLAY_APP) $(CMD_APP) $(CONTROL_APP) $(SMSS_APP) $(CSRSS_APP) $(DESK_CPL) $(TASKMGR_APP) $(NOTEPAD_APP) $(WINVER_APP) $(DXDIAG_APP) $(WHOAMI_APP) $(EXPLORER_APP) $(SC_APP) $(RUNDLL32_APP) $(PROGMAN_APP) $(REGEDIT_APP) $(WINHLP32_APP) $(RESOURCE_MENU_OUTPUTS) $(DRIVER_SYS_FILES) $(WIN32K_DLL) $(KERNEL_ELF) $(FONT_SOURCES) $(MEDIA_FILES) $(REGISTRY_HIVES) $(MAIN_GRP) $(PROGMAN_INI) $(WALLPAPER_STAMP)
 	@mkdir -p $(SYSTEM32_DIR)
+ifdef VDM_ENABLED
+ifeq ($(FDOS_TOOLCHAIN_OK),1)
+	@$(MAKE) $(FDOS_KERNEL_BIN)
+	@$(MAKE) $(FDOS_COMMAND_BIN)
+	@$(MAKE) $(DOS_STAGING_DIR)/.stamp
+endif
+endif
 	@cp "$(MAIN_GRP)" "$(SYSTEM32_DIR)/Main.grp"
 	@cp "$(PROGMAN_INI)" "$(SYSTEM32_DIR)/progman.ini"
 	@mkdir -p $(DRIVERS_DIR)
@@ -626,3 +717,6 @@ run: run-x86
 
 clean:
 	rm -rf $(BUILD_DIR) ntos-x86.iso ntos-amd64.iso
+ifdef VDM_ENABLED
+	@rm -f $(FDOS_KERNEL_BIN) $(FDOS_COMMAND_BIN) $(VDM_IMAGE)
+endif

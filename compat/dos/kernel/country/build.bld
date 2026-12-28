@@ -1,0 +1,47 @@
+# build.bld - rbuild bld file for FreeDOS COUNTRY.SYS
+#
+# Assembles country.asm into the raw COUNTRY.SYS localization data file with
+# NASM 'nasm -o country.sys -l country.lst country.asm` and
+# copies it into the kernel's bin subdirectory.
+#
+# Can be ran on its own in country folder via rbuild or invoked as a
+# subbuild of kernel's build.bld with subbuild country.
+
+# output directories:
+# BUILDDIR is relative to this file's directory, where built
+# BINDIR is relative to parent directory (..), if set (such as by kernel's 
+# build) then country.sys is copied into ../$(BINDIR) after building
+option BUILDDIR default build  help output directory (default build)
+option BINDIR  help kernel builds: also install country.sys into ../BINDIR (kernel root relative)
+
+project FreeDOS-Country
+    platform         DOS16
+    source_dir       .
+    build_dir        $(BUILDDIR)
+    target_assembler nasm
+    default_target   all
+    listfile         on
+end
+
+assemble country
+    source   country.asm
+    output   country.sys
+end
+
+# copy country.sys into the kernel's bin subdirectory when BINDIR is set
+if isdefined BINDIR
+    copy country_install
+        depends  country
+        files    $(country.OUT)
+        to       ../$(BINDIR)
+        flatten
+        mkdir
+    end
+    group all
+        depends country country_install
+    end
+else
+    group all
+        depends country
+    end
+endif

@@ -21,6 +21,7 @@
 #include "core/setup.h"
 #include "core/boot_anim.h"
 #include "core/early_fb.h"
+#include "vdm.h"
 
 extern void WdfPlatformInitialize(void);
 
@@ -137,10 +138,12 @@ static void ShowBootScreen(void *mb_info_ptr) {
 void kmain(uint32_t magic, void *mb_info_ptr) {
     int screen_debug;
     int setup_mode;
+    int vdm_mode;
     (void)magic;
 
     screen_debug = BootOptionRequested(mb_info_ptr, "screen-debug");
     setup_mode = BootOptionRequested(mb_info_ptr, "setup");
+    vdm_mode = BootOptionRequested(mb_info_ptr, "vdm");
     SerialSetDebugEnabled(BootOptionRequested(mb_info_ptr, "debug"));
     SerialSetScreenDebugEnabled(screen_debug);
     SerialInit();
@@ -202,6 +205,17 @@ void kmain(uint32_t magic, void *mb_info_ptr) {
     SerialDebugInfo("Initializing keyboard");
     KeyboardInit();
     if (setup_mode) SetupRun();
+
+    if (vdm_mode) {
+        uint32_t rc;
+        SerialDebugInfo("Initializing FreeDOS VDM");
+        rc = vdm_init();
+        if (rc == VDM_SUCCESS) {
+            vdm_start();  /* never returns */
+        } else {
+            SerialPutString("VDM init failed, continuing normal boot\r\n");
+        }
+    }
 
 #if defined(__x86_64__)
     /* The current NIC backends still contain 32-bit MMIO/PCI assumptions.

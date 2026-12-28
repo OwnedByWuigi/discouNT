@@ -6,9 +6,17 @@ winemaster/
 !include/win32/wine/
 .*/
 *.o
-media/audio/test2.wav
 
 # Explicitly include .github directory
 !.github/
 
 .DS_Store
+
+*.sym
+*.lst
+*.com
+*.obj
+*.o
+*.map
+*.exe
+build/

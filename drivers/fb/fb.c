@@ -1015,7 +1015,6 @@ int FbSetResolution(int width, int height, int bpp) {
     }
     if (!valid) return 0;
     if (!fb_try_bga_mode((uint16_t)width, (uint16_t)height, (uint16_t)bpp)) return 0;
-    FbClearScreen(COLOR_BLUE);
     FbSwapBuffers();
     return 1;
 }

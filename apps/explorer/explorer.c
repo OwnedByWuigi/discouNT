@@ -39,6 +39,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 
+/* Serial trace for headless/VM debugging: the kernel exports these. */
+extern void SerialPutString(const char *text);
+#define EXPL_TRACE(s) SerialPutString("[EXPLORER] " s "\r\n")
+
 #define EXPLORER_INFO_INDEX 0
 
 #define NAV_TOOLBAR_HEIGHT 30
@@ -930,10 +934,15 @@ int WINAPI wWinMain(HINSTANCE hinstance,
 
     memset(&parameters,0,sizeof(parameters));
     explorer_hInstance = hinstance;
+    EXPL_TRACE( "wWinMain enter" );
     parse_command_line(cmdline,&parameters);
+    /* manage_desktop() never returns when /desktop was handled; reaching the
+       next line means the desktop switch was not recognised. */
+    EXPL_TRACE( "parse_command_line done (no /desktop handling)" );
     hres = OleInitialize(NULL);
     if(FAILED(hres))
     {
+        EXPL_TRACE( "ERROR: OleInitialize failed" );
         ERR( "Could not initialize COM\n" );
         ExitProcess(EXIT_FAILURE);
     }
@@ -944,10 +953,12 @@ int WINAPI wWinMain(HINSTANCE hinstance,
     init_info.dwICC = ICC_USEREX_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES;
     if(!InitCommonControlsEx(&init_info))
     {
+        EXPL_TRACE( "ERROR: InitCommonControlsEx failed" );
         ERR( "Could not initialize Comctl\n" );
         ExitProcess(EXIT_FAILURE);
     }
     register_explorer_window_class();
+    EXPL_TRACE( "creating explorer window" );
     make_explorer_window(&parameters);
     return 0;
 }

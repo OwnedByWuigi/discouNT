@@ -1245,10 +1245,10 @@ void CsrssSessionRun(void *mb_info) {
     while (running) {
         UsbPoll();
         if (g_session_state == CSRSS_SESSION_LOGGED_ON && !g_shell_started) {
-            if (csrss_spawn_gui_instance("/DISCOUNT/SYSTEM32/PROGMAN.EXE", "") < 0) {
-                csrss_queue_launch_error("/DISCOUNT/SYSTEM32/PROGMAN.EXE", "The logon shell could not be started.");
+            if (csrss_spawn_gui_instance("/DISCOUNT/SYSTEM32/EXPLORER.EXE", "/desktop=shell,1024x768") < 0) {
+                csrss_queue_launch_error("/DISCOUNT/SYSTEM32/EXPLORER.EXE", "The logon shell could not be started.");
             //if (csrss_spawn_gui_instance("/DISCOUNT/SYSTEM32/CMD.EXE", "") < 0) {
-            //    csrss_queue_launch_error("/DISCOUNT/SYSTEM32/PROGMAN.EXE", "The logon shell could not be started.");
+            //    csrss_queue_launch_error("/DISCOUNT/SYSTEM32/CMD.EXE", "The logon shell could not be started.");
                 g_session_state = CSRSS_SESSION_LOGGING_OFF;
             } else {
                 g_shell_started = 1;

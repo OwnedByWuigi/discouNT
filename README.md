@@ -19,8 +19,10 @@ discouNT can theoretically be booted on real x86 and AMD64 hardware, though I do
 
 ### Credits
 
+FreeDOS team - FreeDOS kernel (/compat/dos/kernel), FreeDOS command.com (/compat/dos/command) for the VDM.
+
 Microsoft - WDF source (/compat/wdf)
 
-ReactOS team - MSGINA source (/dlls/msgina), winineet source (dlls/wininet)
+ReactOS team - MSGINA source (/dlls/msgina), wininet source (dlls/wininet)
 
 WINE team - Basically all of the user-mode apps (/apps)

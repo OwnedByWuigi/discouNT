@@ -20,6 +20,7 @@
  */
 
 #include <stdio.h>
+#include <stdint.h>
 
 #define COBJMACROS
 #define OEMRESOURCE
@@ -36,6 +37,11 @@
 #include "resource.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+
+/* Serial trace for headless/VM debugging: the kernel exports these. */
+extern void SerialPutString(const char *text);
+extern void SerialPrintDec(uint32_t val);
+#define DESKTRACE(s) SerialPutString("[EXPLORER] " s "\r\n")
 
 #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
 #define DESKTOP_ALL_ACCESS 0x01ff
@@ -838,7 +844,9 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
 
     case WM_PAINT:
         {
+            static int painted;
             PAINTSTRUCT ps;
+            if (!painted) { painted = 1; DESKTRACE( "first WM_PAINT" ); }
             BeginPaint( hwnd, &ps );
             PaintDesktop( ps.hdc );
             if (!using_root) draw_launchers( ps.hdc, ps.rcPaint );
@@ -1219,6 +1227,7 @@ void manage_desktop( WCHAR *arg )
 
     /* parse the desktop option */
     /* the option is of the form /desktop=name[,widthxheight[,driver]] */
+    DESKTRACE( "manage_desktop enter" );
     if ((arg[0] == '=' || arg[0] == ',') && arg[1] && arg[1] != ',')
     {
         arg++;
@@ -1260,13 +1269,16 @@ void manage_desktop( WCHAR *arg )
         /* magic: desktop "root" means use the root window */
         if ((using_root = !wcsicmp( name, L"root" ))) desktop = CreateDesktopW( name, NULL, NULL, DF_WINE_ROOT_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
         else desktop = CreateDesktopW( name, NULL, &devmode, DF_WINE_VIRTUAL_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
+        DESKTRACE( "CreateDesktopW done" );
         if (!desktop)
         {
+            DESKTRACE( "ERROR: CreateDesktopW failed" );
             ERR( "failed to create desktop %s error %ld\n", debugstr_w(name), GetLastError() );
             ExitProcess( 1 );
         }
         SetThreadDesktop( desktop );
     }
+    else DESKTRACE( "no named desktop; default path" );
 
     /* the desktop process should always have an admin token */
     status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 );
@@ -1275,6 +1287,9 @@ void manage_desktop( WCHAR *arg )
     /* create the desktop window */
     hwnd = CreateWindowExW( 0, DESKTOP_CLASS_ATOM, NULL,
                             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0, 0, 0, 0, &guid );
+    DESKTRACE( "desktop window created" );
+    SerialPrintDec( (uint32_t)(uintptr_t)hwnd );
+    SerialPutString( "\r\n" );
 
     if (hwnd)
     {
@@ -1294,10 +1309,14 @@ void manage_desktop( WCHAR *arg )
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
         ClipCursor( NULL );
         initialize_display_settings( width, height );
+        DESKTRACE( "display settings done" );
         initialize_appbar();
+        DESKTRACE( "appbar initialized" );
 
         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
+        DESKTRACE( "systray initialized" );
         if (!using_root && enable_launchers) initialize_launchers( hwnd );
+        DESKTRACE( "launchers initialized" );
 
         if ((shell32 = LoadLibraryW( L"shell32.dll" )) &&
             (pShellDDEInit = (void *)GetProcAddress( shell32, (LPCSTR)188)))
@@ -1332,10 +1351,13 @@ void manage_desktop( WCHAR *arg )
     /* run the desktop message loop */
     if (hwnd)
     {
+        DESKTRACE( "entering desktop message loop" );
         TRACE( "desktop message loop starting on hwnd %p\n", hwnd );
         while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
+        DESKTRACE( "desktop message loop exiting" );
         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
     }
+    else DESKTRACE( "ERROR: no desktop window, skipping message loop" );
 
     if (pShellDDEInit) pShellDDEInit( FALSE );
 

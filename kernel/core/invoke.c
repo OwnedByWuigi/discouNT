@@ -85,14 +85,21 @@ int KeInvokeWinMain(void *entry, void *image, const char *command_line,
 
 int KeInvokeWWinMain(void *entry, void *image, const uint32_t *command_line,
                      void *stack, uint32_t stack_size) {
-    /* Native discouNT ELF userland is currently compiled with the toolchain's
-       32-bit wchar_t ABI.  Feeding a UTF-16 buffer here combines adjacent
-       characters and makes switches such as /desktop unrecognisable. */
-    typedef int (*ENTRY)(void *, void *, uint32_t *, int);
-    static uint32_t empty_command_line[1];
+    /* discouNT userland (Explorer included) is compiled with -fshort-wchar,
+       so wWinMain's lpCmdLine is a UTF-16LE buffer.  CSRSS stores the command
+       line as one ASCII character per 32-bit slot; convert it here so wide
+       switches such as /desktop are recognised. */
+    typedef int (*ENTRY)(void *, void *, uint16_t *, int);
+    uint16_t buffer[256];
     (void)stack;
     (void)stack_size;
-    return entry ? ((ENTRY)entry)(image, 0,
-                                  (uint32_t *)(command_line ? command_line : empty_command_line),
-                                  1) : -1;
+    if (!entry) return -1;
+    if (command_line) {
+        int i;
+        for (i = 0; command_line[i] && i < 255; i++) buffer[i] = (uint16_t)command_line[i];
+        buffer[i] = 0;
+    } else {
+        buffer[0] = 0;
+    }
+    return ((ENTRY)entry)(image, 0, buffer, 1);
 }

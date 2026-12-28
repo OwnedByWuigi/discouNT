@@ -22,7 +22,7 @@
 #endif
 
 #define MAX_WINDOWS 32
-#define DESKTOP_COLOR        COLOR_BLUE
+#define DESKTOP_COLOR        COLOR_BLACK
 #define FACE_COLOR           COLOR_LIGHT_GRAY
 #define SHADOW_COLOR         COLOR_DARK_GRAY
 #define FRAME_COLOR          COLOR_BLACK
@@ -407,6 +407,10 @@ static void draw_caption_background(int x, int y, int width, int height, int act
 }
 
 static void draw_window_frame(WINDOW *win) {
+    /* The desktop window never gets the standard client fill: paint_desktop_area
+       has already drawn the wallpaper behind it, and the gray CLIENT_COLOR fill
+       here would cover the wallpaper with a taskbar-colored screen. */
+    if (win->desktop) return;
     int x = win->x;
     int y = win->y;
     int w = win->width;
